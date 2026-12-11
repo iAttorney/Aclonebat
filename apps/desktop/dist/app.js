@@ -13,6 +13,13 @@
 const el = {
   pdfPathInput: document.getElementById("pdfPathInput"),
   openBtn: document.getElementById("openBtn"),
+  browseBtn: document.getElementById("browseBtn"),
+  searchInput: document.getElementById("searchInput"),
+  searchBtn: document.getElementById("searchBtn"),
+  searchCount: document.getElementById("searchCount"),
+  searchPrevBtn: document.getElementById("searchPrevBtn"),
+  searchNextBtn: document.getElementById("searchNextBtn"),
+  undoBtn: document.getElementById("undoBtn"),
   prevPageBtn: document.getElementById("prevPageBtn"),
   nextPageBtn: document.getElementById("nextPageBtn"),
   pageLabel: document.getElementById("pageLabel"),
@@ -85,6 +92,9 @@ const state = {
   paletteOpen: false,
   paletteIndex: 0,
   pageImageUrl: null,
+  searchHits: [],
+  searchIndex: -1,
+  searchQuery: "",
 };
 
 // Tauri v2 IPC. Outside the desktop app this is undefined and demo mode runs.
@@ -139,6 +149,34 @@ async function invokeSavePdf(outputPath, compact) {
     throw new Error("Demo mode: saving is disabled. Open the Tauri desktop app to save a real PDF.");
   }
   return tauriInvoke("save_pdf", { outputPath, compact });
+}
+
+async function invokeUndoPage(page) {
+  if (demoMode) {
+    return undoDemoPage(page);
+  }
+  return tauriInvoke("undo_page", { page });
+}
+
+async function invokeSearchPdf(query) {
+  if (demoMode) {
+    return searchDemoPdf(query);
+  }
+  return tauriInvoke("search_pdf", { query });
+}
+
+async function invokeRenderLivePreviewPng(page, dpi) {
+  if (demoMode) {
+    return renderDemoPagePng(page);
+  }
+  return tauriInvoke("render_live_preview_png", { page, dpi });
+}
+
+async function invokePickPdfFile() {
+  if (demoMode) {
+    return null;
+  }
+  return tauriInvoke("pick_pdf_file");
 }
 
 // ---------------------------------------------------------------------------
@@ -278,6 +316,7 @@ async function loadDocument(path) {
     state.sourcePath = path;
     state.totalPages = getTotalPages(info);
     state.page = 1;
+    clearSearch({ clearInput: true });
     el.savePathInput.value = suggestedOutputPath();
     updateDocMeta();
     await loadCurrentPage();
@@ -315,26 +354,51 @@ async function loadCurrentPage() {
   }
 }
 
-async function renderCurrentPage() {
+function setPageImage(imageBlob) {
+  if (state.pageImageUrl) {
+    URL.revokeObjectURL(state.pageImageUrl);
+  }
+  state.pageImageUrl = URL.createObjectURL(imageBlob);
+  el.pageImage.src = state.pageImageUrl;
+  el.pageImage.alt = `Rendered PDF page ${state.page}`;
+  el.pageWrap.hidden = false;
+  el.emptyState.hidden = true;
+}
+
+async function renderCurrentPage(options = {}) {
+  const livePreview = options.livePreview === true;
   const dpi = Math.round(Math.min(300, Math.max(72, 150 * state.zoom)));
   try {
     let imageBlob;
     if (demoMode) {
-      imageBlob = await invokeRenderPagePng(state.page, dpi);
+      imageBlob = livePreview
+        ? await invokeRenderLivePreviewPng(state.page, dpi)
+        : await invokeRenderPagePng(state.page, dpi);
     } else {
-      const bytes = await invokeRenderPagePng(state.page, dpi);
+      const bytes = livePreview
+        ? await invokeRenderLivePreviewPng(state.page, dpi)
+        : await invokeRenderPagePng(state.page, dpi);
       imageBlob = new Blob([new Uint8Array(bytes)], { type: "image/png" });
     }
-    if (state.pageImageUrl) {
-      URL.revokeObjectURL(state.pageImageUrl);
-    }
-    state.pageImageUrl = URL.createObjectURL(imageBlob);
-    el.pageImage.src = state.pageImageUrl;
-    el.pageImage.alt = `Rendered PDF page ${state.page}`;
-    el.pageWrap.hidden = false;
-    el.emptyState.hidden = true;
+    setPageImage(imageBlob);
+    return livePreview ? "live" : "source";
   } catch (error) {
+    if (livePreview && !demoMode) {
+      // The live preview failed (for example PDFium cannot render the temp
+      // file); fall back to rendering the source page so the canvas is not
+      // left showing stale content, without masking the DOM refresh.
+      // Callers tailor their status message from this "fallback" result.
+      try {
+        const bytes = await invokeRenderPagePng(state.page, dpi);
+        setPageImage(new Blob([new Uint8Array(bytes)], { type: "image/png" }));
+        return "fallback";
+      } catch (fallbackError) {
+        showError(fallbackError, `Could not render page ${state.page}`);
+        return false;
+      }
+    }
     showError(error, `Could not render page ${state.page}`);
+    return false;
   }
 }
 
@@ -381,6 +445,12 @@ function buildOverlays() {
     overlay.style.height = box.height;
     if (node.id === state.selectedId) {
       overlay.classList.add("overlay-node--selected");
+    }
+    if (isSearchMatchOnCurrentPage(node.id)) {
+      overlay.classList.add("overlay-node--search-match");
+    }
+    if (node.id === currentSearchHit()?.node_id) {
+      overlay.classList.add("overlay-node--search-active");
     }
 
     const label = document.createElement("span");
@@ -503,16 +573,26 @@ async function runEdit(dryRun) {
     const applied = Number(report?.applied ?? ops.length);
 
     if (!dryRun) {
-      // Reload the session DOM so the inspector and editor show stored text.
-      // The rendered image still comes from the source file until saving.
+      // Reload the session DOM so the inspector and editor show stored text,
+      // then render the edited session via a temp file so the canvas shows
+      // the live preview immediately (the original file is untouched).
+      // Search hits may no longer match the edited text, so clear them.
+      clearSearch();
       const selectedId = state.selectedId;
       state.dom = await invokeInspectPage(state.page);
-      await renderCurrentPage();
+      const renderResult = await renderCurrentPage({ livePreview: true });
       buildOverlays();
       buildInspector();
       selectNode(selectedId, { keepReport: true });
       showEditReport(report, false);
-      setStatus(`Applied ${applied} edit(s) to ${selectedId}. Save to write the PDF file.`, "success");
+      setStatus(
+        renderResult === "live"
+          ? `Applied ${applied} edit(s) to ${selectedId}. Live preview updated; Save to write the PDF file.`
+          : renderResult === "fallback"
+            ? `Applied ${applied} edit(s) to ${selectedId}. Live preview unavailable, showing the original page; Save to write the PDF file.`
+            : `Applied ${applied} edit(s) to ${selectedId}. Could not render the page; Save to write the PDF file.`,
+        renderResult === "live" ? "success" : "error"
+      );
       showToast(`Applied to ${selectedId}. Save to write the PDF file.`, "success");
     } else {
       showEditReport(report, true);
@@ -558,6 +638,220 @@ function showEditReport(report, dryRun) {
     el.editReport.dataset.tone = "success";
   }
   el.editReport.hidden = false;
+}
+
+// ---------------------------------------------------------------------------
+// Browse, undo, and search
+// ---------------------------------------------------------------------------
+
+function normalizeSearchHits(rawHits) {
+  if (!Array.isArray(rawHits)) return [];
+  return rawHits
+    .map((hit) => ({
+      page_number: Number(hit?.page_number ?? hit?.pageNumber ?? hit?.page ?? 0),
+      node_id: String(hit?.node_id ?? hit?.nodeId ?? ""),
+      bbox: hit?.bbox ?? null,
+      snippet: String(hit?.snippet ?? hit?.text ?? ""),
+    }))
+    .filter((hit) => hit.page_number > 0 && hit.node_id);
+}
+
+function currentSearchHit() {
+  return state.searchIndex >= 0 ? state.searchHits[state.searchIndex] ?? null : null;
+}
+
+function isSearchMatchOnCurrentPage(nodeId) {
+  return state.searchHits.some(
+    (hit) => hit.page_number === state.page && hit.node_id === nodeId
+  );
+}
+
+function updateSearchControls() {
+  const hasDoc = Boolean(state.info);
+  const count = state.searchHits.length;
+  el.searchInput.disabled = !hasDoc;
+  el.searchBtn.disabled = !hasDoc;
+  el.searchPrevBtn.disabled = !hasDoc || count === 0;
+  el.searchNextBtn.disabled = !hasDoc || count === 0;
+  if (count > 0) {
+    el.searchCount.hidden = false;
+    el.searchCount.textContent = `${state.searchIndex + 1} of ${count} match${count === 1 ? "" : "es"}`;
+  } else if (state.searchQuery) {
+    el.searchCount.hidden = false;
+    el.searchCount.textContent = "0 matches";
+  } else {
+    el.searchCount.hidden = true;
+    el.searchCount.textContent = "";
+  }
+}
+
+function clearSearch(options = {}) {
+  state.searchHits = [];
+  state.searchIndex = -1;
+  state.searchQuery = "";
+  if (options.clearInput) {
+    el.searchInput.value = "";
+  }
+  el.overlayLayer
+    .querySelectorAll(".overlay-node--search-match, .overlay-node--search-active")
+    .forEach((overlay) => {
+      overlay.classList.remove("overlay-node--search-match", "overlay-node--search-active");
+    });
+  el.treeView.querySelectorAll(".tree-row--search-match").forEach((row) => {
+    row.classList.remove("tree-row--search-match");
+  });
+  updateSearchControls();
+}
+
+function applySearchHighlights() {
+  buildOverlays();
+  buildInspector();
+  const hit = currentSearchHit();
+  if (hit && hit.page_number === state.page) {
+    const overlay = el.overlayLayer.querySelector(
+      `[data-node-id="${CSS.escape(hit.node_id)}"]`
+    );
+    if (overlay) overlay.scrollIntoView({ block: "nearest", inline: "nearest" });
+  }
+}
+
+async function jumpToSearchHit(index) {
+  const hit = state.searchHits[index];
+  if (!hit) return;
+  state.searchIndex = index;
+  updateSearchControls();
+
+  if (hit.page_number !== state.page) {
+    state.page = hit.page_number;
+    updateTopBar();
+    // loadCurrentPage -> buildOverlays/buildInspector already apply the
+    // search-match highlight classes for this page.
+    await loadCurrentPage();
+  } else {
+    applySearchHighlights();
+  }
+
+  const overlay = el.overlayLayer.querySelector(
+    `[data-node-id="${CSS.escape(hit.node_id)}"]`
+  );
+  if (overlay) overlay.scrollIntoView({ block: "nearest", inline: "nearest" });
+  updateSearchControls();
+}
+
+async function stepSearch(delta) {
+  if (state.searchHits.length === 0) return;
+  const next =
+    (state.searchIndex + delta + state.searchHits.length) % state.searchHits.length;
+  await jumpToSearchHit(next);
+}
+
+async function runSearch() {
+  const query = el.searchInput.value.trim();
+  if (!query) {
+    clearSearch();
+    setStatus("Type text to search for, then press Enter or Search (Ctrl+F).", "info");
+    el.searchInput.focus();
+    return;
+  }
+  if (!state.info) {
+    setStatus("Open a PDF before searching.", "error");
+    return;
+  }
+
+  el.searchBtn.disabled = true;
+  try {
+    const rawHits = await invokeSearchPdf(query);
+    state.searchHits = normalizeSearchHits(rawHits);
+    state.searchQuery = query;
+    state.searchIndex = state.searchHits.length > 0 ? 0 : -1;
+    updateSearchControls();
+
+    if (state.searchHits.length === 0) {
+      setStatus(`No matches for "${query}" in this document.`, "info");
+      showToast(`No matches for "${query}".`, "info");
+      return;
+    }
+
+    await jumpToSearchHit(0);
+    const hit = currentSearchHit();
+    setStatus(
+      `Found ${state.searchHits.length} match(es) for "${query}": page ${hit.page_number}, node ${hit.node_id}.`,
+      "success"
+    );
+  } catch (error) {
+    showError(error, "Search failed");
+  } finally {
+    updateSearchControls();
+  }
+}
+
+function focusSearch() {
+  if (!state.info) {
+    setStatus("Open a PDF before searching.", "error");
+  }
+  el.searchInput.focus();
+  el.searchInput.select();
+}
+
+async function undoCurrentPage() {
+  if (!state.info) {
+    setStatus("Open a PDF before undoing.", "error");
+    return;
+  }
+  el.undoBtn.disabled = true;
+  try {
+    state.dom = await invokeUndoPage(state.page);
+    clearSearch();
+    clearSelection();
+    updatePageSize();
+    const renderResult = await renderCurrentPage({ livePreview: true });
+    buildOverlays();
+    buildInspector();
+    updateTopBar();
+    setStatus(
+      renderResult === "live"
+        ? `Undid the last edit on page ${state.page}. Live preview refreshed.`
+        : renderResult === "fallback"
+          ? `Undid the last edit on page ${state.page}. Live preview unavailable, showing the original page.`
+          : `Undid the last edit on page ${state.page}. Could not render the page.`,
+      renderResult === "live" ? "success" : "error"
+    );
+    showToast(`Undid the last edit on page ${state.page}.`, "success");
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error);
+    if (/undo|empty|nothing/i.test(message)) {
+      setStatus("Nothing to undo on this page.", "info");
+      showToast("Nothing to undo on this page.", "info");
+    } else {
+      showError(error, "Undo failed");
+    }
+  } finally {
+    updateTopBar();
+  }
+}
+
+async function browseForPdf() {
+  if (demoMode) {
+    setStatus(
+      "Browse… is available in the desktop app. In this browser demo, type a PDF path and press Open.",
+      "info"
+    );
+    el.pdfPathInput.focus();
+    el.pdfPathInput.select();
+    return;
+  }
+  try {
+    setStatus("Opening file dialog…", "info");
+    const picked = await invokePickPdfFile();
+    if (!picked) {
+      setStatus("No file selected.", "info");
+      return;
+    }
+    el.pdfPathInput.value = picked;
+    await loadDocument(picked);
+  } catch (error) {
+    showError(error, "Could not open file dialog");
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -636,6 +930,9 @@ function buildTreeRow(node) {
   row.setAttribute("aria-label", `Select node ${node.id}, ${kind}`);
   if (node.id === state.selectedId) {
     row.classList.add("tree-row--selected");
+  }
+  if (isSearchMatchOnCurrentPage(node.id)) {
+    row.classList.add("tree-row--search-match");
   }
 
   const head = document.createElement("span");
@@ -722,7 +1019,10 @@ function updateTopBar() {
   el.zoomInBtn.disabled = !hasDoc;
   el.zoomLabelBtn.disabled = !hasDoc;
   el.saveBtn.disabled = !hasDoc;
+  el.undoBtn.disabled = !hasDoc;
   el.openBtn.disabled = false;
+  el.browseBtn.disabled = false;
+  updateSearchControls();
 }
 
 function updateDocMeta() {
@@ -833,6 +1133,24 @@ function getPaletteActions() {
         el.pdfPathInput.focus();
         el.pdfPathInput.select();
       },
+    },
+    {
+      id: "browse",
+      label: "Browse for PDF…",
+      hint: "File dialog",
+      run: browseForPdf,
+    },
+    {
+      id: "search",
+      label: "Search document",
+      hint: "Ctrl+F",
+      run: focusSearch,
+    },
+    {
+      id: "undo",
+      label: "Undo last edit on this page",
+      hint: "Ctrl+Z",
+      run: undoCurrentPage,
     },
     {
       id: "toggle-xray",
@@ -1009,6 +1327,22 @@ function onGlobalKeyDown(event) {
     return;
   }
 
+  if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === "f") {
+    event.preventDefault();
+    focusSearch();
+    return;
+  }
+
+  if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === "z") {
+    // Native text undo keeps working inside inputs/textareas; page undo
+    // applies everywhere else (buttons, canvas, body).
+    if (!isEditableTarget(event.target)) {
+      event.preventDefault();
+      undoCurrentPage();
+    }
+    return;
+  }
+
   if (event.key === "Tab" && !state.paletteOpen && !isEditableTarget(event.target)) {
     event.preventDefault();
     toggleXray();
@@ -1021,6 +1355,9 @@ function onGlobalKeyDown(event) {
     } else if (!el.saveMenu.hidden) {
       closeSaveMenu();
       el.saveBtn.focus();
+    } else if (event.target === el.searchInput) {
+      clearSearch({ clearInput: true });
+      el.searchInput.blur();
     } else if (!el.editPanel.hidden && event.target !== el.editTextarea) {
       closeEditPanel();
     }
@@ -1046,6 +1383,7 @@ function onPaletteInputKeyDown(event) {
 // ---------------------------------------------------------------------------
 
 const demoDomByPage = new Map();
+const demoUndoStacks = new Map();
 
 function getDemoDom(page) {
   if (!demoDomByPage.has(page)) {
@@ -1108,9 +1446,45 @@ function createDemoDom(pageNumber) {
   };
 }
 
+function getDemoUndoStack(page) {
+  if (!demoUndoStacks.has(page)) {
+    demoUndoStacks.set(page, []);
+  }
+  return demoUndoStacks.get(page);
+}
+
+function undoDemoPage(page) {
+  const previous = getDemoUndoStack(page).pop();
+  if (!previous) {
+    throw new Error("Nothing to undo on this page (empty undo stack).");
+  }
+  demoDomByPage.set(page, previous);
+  return cloneDemoDom(page);
+}
+
+function searchDemoPdf(query) {
+  const needle = String(query).toLowerCase();
+  const total = state.totalPages || getTotalPages(state.info) || 3;
+  const hits = [];
+  for (let page = 1; page <= total; page += 1) {
+    for (const node of getDemoDom(page).nodes) {
+      if (node.text && String(node.text).toLowerCase().includes(needle)) {
+        hits.push({
+          page_number: page,
+          node_id: node.id,
+          bbox: node.bbox,
+          snippet: String(node.text),
+        });
+      }
+    }
+  }
+  return hits;
+}
+
 function applyDemoEdits(page, ops, dryRun) {
   const dom = getDemoDom(page);
   const warnings = [];
+  let snapshotPushed = false;
 
   for (const op of ops) {
     if (op.op !== "replace_text") {
@@ -1128,6 +1502,10 @@ function applyDemoEdits(page, ops, dryRun) {
       });
     }
     if (!dryRun) {
+      if (!snapshotPushed) {
+        getDemoUndoStack(page).push(JSON.parse(JSON.stringify(dom)));
+        snapshotPushed = true;
+      }
       node.text = op.text;
     }
   }
@@ -1234,10 +1612,28 @@ async function openFromInput() {
 
 function wireEvents() {
   el.openBtn.addEventListener("click", openFromInput);
+  el.browseBtn.addEventListener("click", browseForPdf);
   el.pdfPathInput.addEventListener("keydown", (event) => {
     if (event.key === "Enter") {
       event.preventDefault();
       openFromInput();
+    }
+  });
+
+  el.undoBtn.addEventListener("click", undoCurrentPage);
+
+  el.searchBtn.addEventListener("click", runSearch);
+  el.searchPrevBtn.addEventListener("click", () => stepSearch(-1));
+  el.searchNextBtn.addEventListener("click", () => stepSearch(1));
+  el.searchInput.addEventListener("keydown", (event) => {
+    if (event.key === "Enter") {
+      event.preventDefault();
+      runSearch();
+    }
+  });
+  el.searchInput.addEventListener("input", () => {
+    if (!el.searchInput.value.trim()) {
+      clearSearch();
     }
   });
 

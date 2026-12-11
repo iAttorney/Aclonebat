@@ -26,7 +26,28 @@
             autocomplete="off"
             placeholder="Path to PDF, for example C:\Documents\report.pdf"
           />
+          <button id="browseBtn" class="btn" type="button" title="Browse for a local PDF file">Browse…</button>
           <button id="openBtn" class="btn btn-primary" type="button">Open</button>
+        </div>
+
+        <div class="topbar-group topbar-group--search" role="search" aria-label="Search document">
+          <label class="sr-only" for="searchInput">Search document</label>
+          <input
+            id="searchInput"
+            class="search-input"
+            type="text"
+            spellcheck="false"
+            autocomplete="off"
+            placeholder="Search text in PDF…"
+            disabled
+          />
+          <button id="searchBtn" class="btn" type="button" disabled title="Search the document (Ctrl+F)">
+            Search
+            <kbd class="kbd">Ctrl+F</kbd>
+          </button>
+          <span id="searchCount" class="search-count" aria-live="polite" hidden></span>
+          <button id="searchPrevBtn" class="btn btn-icon" type="button" aria-label="Previous match" title="Previous match" disabled>↑</button>
+          <button id="searchNextBtn" class="btn btn-icon" type="button" aria-label="Next match" title="Next match" disabled>↓</button>
         </div>
 
         <div class="topbar-group" role="group" aria-label="Page navigation">
@@ -69,6 +90,16 @@
             title="Toggle inspector panel"
           >
             Inspector
+          </button>
+          <button
+            id="undoBtn"
+            class="btn"
+            type="button"
+            disabled
+            title="Undo the last edit on this page (Ctrl+Z)"
+          >
+            Undo
+            <kbd class="kbd">Ctrl+Z</kbd>
           </button>
         </div>
 
@@ -137,10 +168,12 @@
                 <span class="empty-line empty-line--short"></span>
               </div>
               <h1>Open a PDF to begin</h1>
-              <p>Paste a local file path above, or use the demo page shown outside the desktop app.</p>
+              <p>Click Browse… to pick a local PDF, paste a path above, or use the demo page shown outside the desktop app.</p>
               <ul class="shortcut-list">
                 <li><kbd class="kbd">Tab</kbd> Toggle X-Ray overlay</li>
                 <li><kbd class="kbd">Ctrl+K</kbd> Command palette</li>
+                <li><kbd class="kbd">Ctrl+F</kbd> Search the document</li>
+                <li><kbd class="kbd">Ctrl+Z</kbd> Undo the last edit on this page</li>
                 <li>Click a highlighted block on the page to edit its text</li>
               </ul>
             </div>
@@ -225,6 +258,8 @@
         <span id="docMeta" class="status-meta"></span>
         <span class="status-shortcuts">
           <kbd class="kbd">Tab</kbd> X-Ray
+          <kbd class="kbd">Ctrl+F</kbd> Search
+          <kbd class="kbd">Ctrl+Z</kbd> Undo
           <kbd class="kbd">Ctrl+K</kbd> Commands
         </span>
       </footer>
