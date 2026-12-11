@@ -3,6 +3,10 @@ use aclonebat_pde::Rect;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
+pub mod reflow;
+
+pub use reflow::{ReflowResult, reflow_text_for_box};
+
 #[derive(Debug, Error)]
 pub enum EditError {
     #[error("node not found: {0}")]
@@ -90,17 +94,53 @@ pub fn apply_dom_edits(
 
     for op in ops {
         match op {
-            EditOp::ReplaceText { node_id, text, .. } => {
+            EditOp::ReplaceText {
+                node_id,
+                text,
+                overflow,
+            } => {
                 let node = working
                     .nodes
                     .iter_mut()
                     .find(|n| n.id == *node_id)
                     .ok_or_else(|| EditError::NodeNotFound(node_id.clone()))?;
-                let old_len = node.text.as_deref().map_or(0, str::len);
-                if text.len() > old_len.saturating_mul(2).max(32) {
+
+                let box_width_pt = node.bbox.x1 - node.bbox.x0;
+                let box_height_pt = node.bbox.y1 - node.bbox.y0;
+                let original_font_size = node.style.as_ref().map_or(12.0, |style| style.font_size);
+                let result = reflow_text_for_box(
+                    text,
+                    box_width_pt,
+                    box_height_pt,
+                    original_font_size,
+                    *overflow,
+                );
+
+                let mut still_overflowed = result.overflowed;
+                if matches!(overflow, OverflowPolicy::Auto)
+                    && result.estimated_height > box_height_pt
+                {
+                    // Expand downward (PDF y0 is the bottom edge) so the
+                    // box height becomes exactly the estimated height.
+                    node.bbox.y0 = node.bbox.y1 - result.estimated_height;
+                    still_overflowed = false;
+                }
+                if matches!(overflow, OverflowPolicy::ShrinkToFit)
+                    && result.fitted_font_size < original_font_size
+                    && let Some(style) = node.style.as_mut()
+                {
+                    style.font_size = result.fitted_font_size;
+                }
+                if still_overflowed {
                     warnings.push(EditWarning {
                         node_id: node_id.clone(),
-                        message: "replacement text is significantly longer than original; verify layout overflow".into(),
+                        message: format!(
+                            "text overflow: estimated height {:.1}pt exceeds box height {:.1}pt ({} line(s) at {:.1}pt font size)",
+                            result.estimated_height,
+                            box_height_pt,
+                            result.lines.len(),
+                            result.fitted_font_size
+                        ),
                     });
                 }
                 node.text = Some(text.clone());
