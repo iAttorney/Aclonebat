@@ -1,0 +1,9 @@
+[package]
+name = "aclonebat-dissect"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+aclonebat-pde.workspace = true
+rstar.workspace = true
+serde.workspace = true

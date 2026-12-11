@@ -1,0 +1,38 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/aclonebat-cos",
+    "crates/aclonebat-pde",
+    "crates/aclonebat-dissect",
+    "crates/aclonebat-render",
+    "crates/aclonebat-edit",
+    "crates/aclonebat-core",
+    "crates/aclonebat-mcp",
+    "crates/aclonebat-cli",
+]
+exclude = [
+    "apps/desktop/src-tauri",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+
+[workspace.dependencies]
+anyhow = "1"
+clap = { version = "4", features = ["derive"] }
+image = { version = "0.25", default-features = false, features = ["png"] }
+lopdf = "0.34"
+pdfium-render = "0.8"
+rstar = "0.12"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+
+aclonebat-cos = { path = "crates/aclonebat-cos" }
+aclonebat-pde = { path = "crates/aclonebat-pde" }
+aclonebat-dissect = { path = "crates/aclonebat-dissect" }
+aclonebat-render = { path = "crates/aclonebat-render" }
+aclonebat-edit = { path = "crates/aclonebat-edit" }
+aclonebat-core = { path = "crates/aclonebat-core" }
+aclonebat-mcp = { path = "crates/aclonebat-mcp" }

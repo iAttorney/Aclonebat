@@ -1,0 +1,13 @@
+[package]
+name = "aclonebat-core"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+aclonebat-cos.workspace = true
+aclonebat-dissect.workspace = true
+aclonebat-edit.workspace = true
+aclonebat-pde.workspace = true
+aclonebat-render.workspace = true
+serde.workspace = true
+thiserror.workspace = true

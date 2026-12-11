@@ -1,0 +1,15 @@
+[package]
+name = "aclonebat-cli"
+version.workspace = true
+edition.workspace = true
+
+[[bin]]
+name = "aclonebat"
+path = "src/main.rs"
+
+[dependencies]
+aclonebat-core.workspace = true
+aclonebat-mcp.workspace = true
+anyhow.workspace = true
+clap.workspace = true
+serde_json.workspace = true

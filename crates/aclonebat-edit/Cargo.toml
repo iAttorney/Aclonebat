@@ -1,0 +1,10 @@
+[package]
+name = "aclonebat-edit"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+aclonebat-dissect.workspace = true
+aclonebat-pde.workspace = true
+serde.workspace = true
+thiserror.workspace = true
