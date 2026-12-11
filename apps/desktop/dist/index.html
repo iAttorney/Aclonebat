@@ -1,0 +1,261 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Aclonebat</title>
+    <link rel="stylesheet" href="app.css" />
+  </head>
+  <body>
+    <div class="app">
+      <header class="topbar">
+        <div class="brand">
+          <span class="brand-mark" aria-hidden="true">
+            <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><path d="M14 2v6h6"/><path d="M9 13h6M9 17h4"/></svg>
+          </span>
+          <span class="brand-name">Aclonebat</span>
+        </div>
+
+        <div class="topbar-group topbar-group--path">
+          <label class="sr-only" for="pdfPathInput">PDF path</label>
+          <input
+            id="pdfPathInput"
+            class="path-input"
+            type="text"
+            spellcheck="false"
+            autocomplete="off"
+            placeholder="Path to PDF, for example C:\Documents\report.pdf"
+          />
+          <button id="openBtn" class="btn btn-primary" type="button">Open</button>
+        </div>
+
+        <div class="topbar-group" role="group" aria-label="Page navigation">
+          <button id="prevPageBtn" class="btn btn-icon" type="button" aria-label="Previous page" disabled>
+            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m15 18-6-6 6-6"/></svg>
+          </button>
+          <span id="pageLabel" class="page-label" aria-live="polite">Page 0 of 0</span>
+          <button id="nextPageBtn" class="btn btn-icon" type="button" aria-label="Next page" disabled>
+            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m9 18 6-6-6-6"/></svg>
+          </button>
+        </div>
+
+        <div class="topbar-divider" aria-hidden="true"></div>
+
+        <div class="topbar-group" role="group" aria-label="Zoom">
+          <button id="zoomOutBtn" class="btn btn-icon" type="button" aria-label="Zoom out">−</button>
+          <button id="zoomLabelBtn" class="btn btn-zoom-label" type="button" title="Reset zoom to 100%">100%</button>
+          <button id="zoomInBtn" class="btn btn-icon" type="button" aria-label="Zoom in">+</button>
+        </div>
+
+        <div class="topbar-divider" aria-hidden="true"></div>
+
+        <div class="topbar-group">
+          <button
+            id="xrayBtn"
+            class="btn btn-toggle"
+            type="button"
+            aria-pressed="true"
+            title="Toggle X-Ray Semantic DOM overlay (Tab)"
+          >
+            X-Ray
+            <kbd class="kbd">Tab</kbd>
+          </button>
+          <button
+            id="inspectorBtn"
+            class="btn btn-toggle"
+            type="button"
+            aria-pressed="true"
+            aria-controls="inspector"
+            title="Toggle inspector panel"
+          >
+            Inspector
+          </button>
+        </div>
+
+        <div class="topbar-spacer"></div>
+
+        <div class="save-wrap">
+          <button
+            id="saveBtn"
+            class="btn btn-toggle"
+            type="button"
+            aria-haspopup="dialog"
+            aria-expanded="false"
+            aria-controls="saveMenu"
+            disabled
+          >
+            Save
+            <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m6 9 6 6 6-6"/></svg>
+          </button>
+
+          <div id="saveMenu" class="save-menu" role="dialog" aria-label="Save PDF" hidden>
+            <label class="field-label" for="savePathInput">Output path</label>
+            <input
+              id="savePathInput"
+              class="path-input path-input--full"
+              type="text"
+              spellcheck="false"
+              autocomplete="off"
+              placeholder="C:\Documents\report-edited.pdf"
+            />
+            <p class="save-hint">
+              Incremental keeps the original structure and appends changes. Compact rewrites
+              and compresses the file, pruning unused objects.
+            </p>
+            <div class="save-actions">
+              <button id="saveIncrementalBtn" class="btn btn-primary" type="button">Save incremental</button>
+              <button id="saveCompactBtn" class="btn" type="button">Save compact</button>
+            </div>
+          </div>
+        </div>
+
+        <button id="paletteBtn" class="btn" type="button" title="Command palette (Ctrl+K)">
+          Commands
+          <kbd class="kbd">Ctrl+K</kbd>
+        </button>
+      </header>
+
+      <div id="demoBanner" class="demo-banner" role="note" hidden>
+        Offline demo: this page was opened in a plain browser, outside the Tauri desktop app.
+        Tauri commands are unavailable, so a synthetic document is shown instead. Open
+        <strong>Aclonebat.exe</strong> to edit real PDFs. All demo data stays on this machine.
+      </div>
+
+      <div class="workspace">
+        <main class="stage" id="stage">
+          <div id="pageLoading" class="page-loading" hidden>
+            <span class="spinner" aria-hidden="true"></span>
+            <span>Loading page…</span>
+          </div>
+
+          <div class="stage-scroll" id="stageScroll">
+            <div id="emptyState" class="empty-state">
+              <div class="empty-sheet" aria-hidden="true">
+                <span class="empty-line empty-line--short"></span>
+                <span class="empty-line"></span>
+                <span class="empty-line"></span>
+                <span class="empty-line empty-line--short"></span>
+              </div>
+              <h1>Open a PDF to begin</h1>
+              <p>Paste a local file path above, or use the demo page shown outside the desktop app.</p>
+              <ul class="shortcut-list">
+                <li><kbd class="kbd">Tab</kbd> Toggle X-Ray overlay</li>
+                <li><kbd class="kbd">Ctrl+K</kbd> Command palette</li>
+                <li>Click a highlighted block on the page to edit its text</li>
+              </ul>
+            </div>
+
+            <div id="pageWrap" class="page-wrap" hidden>
+              <img id="pageImage" class="page-image" alt="Rendered PDF page" draggable="false" />
+              <div id="overlayLayer" class="overlay-layer" aria-label="Semantic DOM overlay"></div>
+            </div>
+          </div>
+
+          <section id="editPanel" class="edit-panel" aria-label="Node editor" hidden>
+            <div class="edit-panel-head">
+              <div class="edit-panel-title">
+                <span id="editNodeKind" class="kind-chip">paragraph</span>
+                <code id="editNodeId" class="edit-node-id">node</code>
+              </div>
+              <button id="editCloseBtn" class="btn btn-icon" type="button" aria-label="Close node editor">×</button>
+            </div>
+
+            <dl class="edit-meta">
+              <div>
+                <dt>Font</dt>
+                <dd id="editFontStyle">—</dd>
+              </div>
+              <div>
+                <dt>Bounding box (PDF pts)</dt>
+                <dd id="editBbox">—</dd>
+              </div>
+            </dl>
+
+            <label class="field-label" for="editTextarea">Text</label>
+            <textarea id="editTextarea" class="edit-textarea" rows="3" spellcheck="false"></textarea>
+
+            <div id="editReport" class="edit-report" role="status" hidden></div>
+
+            <div class="edit-actions">
+              <button id="dryRunBtn" class="btn" type="button">Dry-run</button>
+              <button id="applyBtn" class="btn btn-primary" type="button">Apply</button>
+            </div>
+          </section>
+        </main>
+
+        <button
+          id="inspectorExpandBtn"
+          class="inspector-rail"
+          type="button"
+          aria-label="Expand inspector"
+          aria-expanded="false"
+          hidden
+        >
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m15 18-6-6 6-6" transform="rotate(180 12 12)"/></svg>
+          <span class="inspector-rail-label">Inspector</span>
+        </button>
+
+        <aside id="inspector" class="inspector" aria-label="Inspector">
+          <div class="inspector-head">
+            <h2 class="inspector-title">Inspector</h2>
+            <button id="inspectorCollapseBtn" class="btn btn-icon" type="button" aria-label="Collapse inspector" aria-expanded="true" aria-controls="inspector">
+              <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m9 18 6-6-6-6"/></svg>
+            </button>
+          </div>
+
+          <div class="inspector-subhead">
+            <span id="nodeCountLabel" class="inspector-meta-text">No document open</span>
+          </div>
+          <p id="inspectorMeta" class="inspector-meta"></p>
+
+          <div class="segmented" role="group" aria-label="Inspector view">
+            <button id="viewTreeBtn" class="segmented-btn" type="button" aria-pressed="true">Tree</button>
+            <button id="viewJsonBtn" class="segmented-btn" type="button" aria-pressed="false">JSON</button>
+          </div>
+
+          <div id="treeView" class="tree-view" role="tree" aria-label="Page nodes"></div>
+          <pre id="jsonView" class="json-view" hidden tabindex="0" aria-label="Raw page JSON"></pre>
+        </aside>
+      </div>
+
+      <footer class="statusbar">
+        <span id="statusMessage" class="status-message" role="status" aria-live="polite">
+          Open a local PDF path, then press Open.
+        </span>
+        <span id="docMeta" class="status-meta"></span>
+        <span class="status-shortcuts">
+          <kbd class="kbd">Tab</kbd> X-Ray
+          <kbd class="kbd">Ctrl+K</kbd> Commands
+        </span>
+      </footer>
+    </div>
+
+    <div id="paletteBackdrop" class="palette-backdrop" hidden>
+      <div class="palette" role="dialog" aria-modal="true" aria-label="Command palette">
+        <div class="palette-input-row">
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="11" cy="11" r="7"/><path d="m21 21-4.3-4.3"/></svg>
+          <label class="sr-only" for="paletteInput">Search commands</label>
+          <input
+            id="paletteInput"
+            class="palette-input"
+            type="text"
+            autocomplete="off"
+            spellcheck="false"
+            placeholder="Type a command…"
+          />
+          <kbd class="kbd">Esc</kbd>
+        </div>
+        <div id="paletteList" class="palette-list" role="listbox" aria-label="Commands"></div>
+        <div class="palette-foot">
+          <span><kbd class="kbd">↑</kbd><kbd class="kbd">↓</kbd> Navigate</span>
+          <span><kbd class="kbd">Enter</kbd> Run</span>
+          <span><kbd class="kbd">Esc</kbd> Close</span>
+        </div>
+      </div>
+    </div>
+
+    <div id="toast" class="toast" role="status" aria-live="polite" hidden></div>
+
+    <script src="app.js"></script>
+  </body>
+</html>

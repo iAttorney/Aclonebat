@@ -1,7 +1,6 @@
 /target
 **/target
 apps/desktop/node_modules
-apps/desktop/dist
 *.pdf.tmp
 .DS_Store
 Thumbs.db
