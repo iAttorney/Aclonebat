@@ -3,15 +3,22 @@ use std::path::{Path, PathBuf};
 
 use aclonebat_cos::{CosDocument, CosError, DocumentInfo, SaveMode};
 use aclonebat_dissect::{PageDom, dissect_page};
-use aclonebat_edit::{EditError, EditOp, EditReport, UndoStack, apply_dom_edits};
-use aclonebat_pde::{PdeError, Rect, extract_page_pde, rewrite_page_text_ops};
+use aclonebat_edit::{
+    EditError, EditOp, EditReport, RedactionReport, UndoStack, apply_dom_edits, plan_redactions,
+    verify_redaction,
+};
+use aclonebat_ocr::{ScanAnalysis, detect_scanned_page};
+use aclonebat_pde::{PdeError, Rect, extract_page_pde, redact::redact_page_content, rewrite_page_text_ops};
 use aclonebat_render::{PdfRenderer, RenderError};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 pub use aclonebat_cos::{DocumentInfo as PdfDocumentInfo, SaveMode as PdfSaveMode};
 pub use aclonebat_dissect::{DomNode, NodeKind, PageDom as DissectedPageDom};
-pub use aclonebat_edit::{EditOp as SemanticEditOp, EditReport as SemanticEditReport, OverflowPolicy};
+pub use aclonebat_edit::{
+    EditOp as SemanticEditOp, EditReport as SemanticEditReport, OverflowPolicy, RedactionReport as PdfRedactionReport,
+};
+pub use aclonebat_ocr::ScanAnalysis as PageScanAnalysis;
 pub use aclonebat_pde::Rect as PdfRect;
 
 #[derive(Debug, Error)]
@@ -129,6 +136,42 @@ impl DocumentSession {
             .pop()?;
         self.dom_cache.insert(page_number, prev);
         Ok(())
+    }
+
+    /// Analyzes whether a page is a raster scan requiring offline OCR.
+    pub fn detect_scan(&self, page_number: u32) -> Result<ScanAnalysis, CoreError> {
+        let pde = extract_page_pde(&self.cos, page_number)?;
+        Ok(detect_scanned_page(&pde))
+    }
+
+    /// Physically excises text operators matching `rects` or `patterns` from a page's
+    /// PDF content stream, draws opaque black redaction boxes, refreshes the DOM cache,
+    /// and verifies 0 residual matches remain.
+    pub fn redact_page(
+        &mut self,
+        page_number: u32,
+        rects: &[Rect],
+        patterns: &[String],
+        label: Option<&str>,
+    ) -> Result<RedactionReport, CoreError> {
+        let dom = self.inspect_page(page_number)?.clone();
+        let plan = plan_redactions(&dom, rects, patterns);
+        let excised_ops = redact_page_content(
+            &mut self.cos,
+            page_number,
+            &plan.op_indices,
+            &plan.rects,
+            label,
+        )?;
+        self.dom_cache.remove(&page_number);
+        self.original_doms.remove(&page_number);
+        let refreshed = self.inspect_page(page_number)?;
+        let verified_clean = verify_redaction(refreshed, patterns);
+        Ok(RedactionReport {
+            excised_ops,
+            redacted_nodes: plan.node_ids,
+            verified_clean,
+        })
     }
 
     pub fn render_page_png(

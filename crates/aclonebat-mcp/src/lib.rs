@@ -161,6 +161,35 @@ fn handle_tool_call(
                 None => return tool_error(id, format!("unknown doc_id: {doc_id}")),
             }
         }
+        "redact" => {
+            let doc_id = args.get("doc_id").and_then(Value::as_str).unwrap_or("");
+            let page = args.get("page").and_then(Value::as_u64).unwrap_or(1) as u32;
+            let patterns: Vec<String> = args
+                .get("patterns")
+                .and_then(Value::as_array)
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(Value::as_str)
+                        .map(str::to_string)
+                        .collect()
+                })
+                .unwrap_or_default();
+            let label = args.get("label").and_then(Value::as_str);
+            match sessions.get_mut(doc_id) {
+                Some(session) => session
+                    .redact_page(page, &[], &patterns, label)
+                    .map(|rep| json!(rep)),
+                None => return tool_error(id, format!("unknown doc_id: {doc_id}")),
+            }
+        }
+        "detect_scan" => {
+            let doc_id = args.get("doc_id").and_then(Value::as_str).unwrap_or("");
+            let page = args.get("page").and_then(Value::as_u64).unwrap_or(1) as u32;
+            match sessions.get(doc_id) {
+                Some(session) => session.detect_scan(page).map(|scan| json!(scan)),
+                None => return tool_error(id, format!("unknown doc_id: {doc_id}")),
+            }
+        }
         "save_pdf" => {
             let doc_id = args.get("doc_id").and_then(Value::as_str).unwrap_or("");
             let output_path = args.get("output_path").and_then(Value::as_str).unwrap_or("");
@@ -281,6 +310,32 @@ fn tool_definitions() -> Value {
                     "output_path": { "type": "string" }
                 },
                 "required": ["doc_id", "page", "output_path"]
+            }
+        },
+        {
+            "name": "redact",
+            "description": "Physically excise matching text from a PDF page content stream and verify 0 residual matches.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "doc_id": { "type": "string" },
+                    "page": { "type": "integer", "minimum": 1 },
+                    "patterns": { "type": "array", "items": { "type": "string" } },
+                    "label": { "type": "string" }
+                },
+                "required": ["doc_id", "page", "patterns"]
+            }
+        },
+        {
+            "name": "detect_scan",
+            "description": "Detect whether a PDF page is a raster scan requiring offline OCR.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "doc_id": { "type": "string" },
+                    "page": { "type": "integer", "minimum": 1 }
+                },
+                "required": ["doc_id", "page"]
             }
         },
         {

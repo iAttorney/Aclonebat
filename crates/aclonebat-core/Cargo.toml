@@ -7,6 +7,7 @@ edition.workspace = true
 aclonebat-cos.workspace = true
 aclonebat-dissect.workspace = true
 aclonebat-edit.workspace = true
+aclonebat-ocr.workspace = true
 aclonebat-pde.workspace = true
 aclonebat-render.workspace = true
 serde.workspace = true
