@@ -6,6 +6,8 @@ use lopdf::{Document, Encoding, Object, ObjectId};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
+pub mod redact;
+
 #[derive(Debug, Error)]
 pub enum PdeError {
     #[error("COS error: {0}")]

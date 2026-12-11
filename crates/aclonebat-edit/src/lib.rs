@@ -3,8 +3,10 @@ use aclonebat_pde::Rect;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
+pub mod redact;
 pub mod reflow;
 
+pub use redact::{RedactionPlan, RedactionReport, plan_redactions, verify_redaction};
 pub use reflow::{ReflowResult, reflow_text_for_box};
 
 #[derive(Debug, Error)]
