@@ -4,6 +4,7 @@ members = [
     "crates/aclonebat-cos",
     "crates/aclonebat-pde",
     "crates/aclonebat-dissect",
+    "crates/aclonebat-ocr",
     "crates/aclonebat-render",
     "crates/aclonebat-edit",
     "crates/aclonebat-core",
@@ -32,6 +33,7 @@ thiserror = "2"
 aclonebat-cos = { path = "crates/aclonebat-cos" }
 aclonebat-pde = { path = "crates/aclonebat-pde" }
 aclonebat-dissect = { path = "crates/aclonebat-dissect" }
+aclonebat-ocr = { path = "crates/aclonebat-ocr" }
 aclonebat-render = { path = "crates/aclonebat-render" }
 aclonebat-edit = { path = "crates/aclonebat-edit" }
 aclonebat-core = { path = "crates/aclonebat-core" }
