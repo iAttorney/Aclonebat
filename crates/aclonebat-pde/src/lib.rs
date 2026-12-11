@@ -165,6 +165,11 @@ pub fn extract_page_pde(doc: &CosDocument, page_number: u32) -> Result<PdePageCo
                 gs.text_matrix = gs.line_matrix;
             }
             "Tj" | "'" | "\"" => {
+                if op.operator == "'" || op.operator == "\"" {
+                    let t = [1.0, 0.0, 0.0, 1.0, 0.0, -gs.leading];
+                    gs.line_matrix = mul_matrix(t, gs.line_matrix);
+                    gs.text_matrix = gs.line_matrix;
+                }
                 if let Some(text) = op
                     .operands
                     .last()
@@ -172,7 +177,7 @@ pub fn extract_page_pde(doc: &CosDocument, page_number: u32) -> Result<PdePageCo
                     && !text.is_empty()
                 {
                     let (x, y, effective_size) = text_origin(&gs);
-                    let est_width = (text.chars().count() as f32) * effective_size * 0.5;
+                    let est_width = (text.chars().count() as f32) * effective_size * 0.55;
                     elements.push(PdeElement::TextRun(TextRun {
                         text,
                         font_name: gs.font_name.clone(),
@@ -180,23 +185,28 @@ pub fn extract_page_pde(doc: &CosDocument, page_number: u32) -> Result<PdePageCo
                         bbox: Rect::new(x, y, x + est_width, y + effective_size),
                         op_index,
                     }));
+                    advance_text_x(&mut gs, est_width);
                 }
             }
             "TJ" => {
                 if let Some(Object::Array(items)) = op.operands.first() {
                     let mut combined = String::new();
+                    let mut extra_kern_pt = 0.0f32;
                     for item in items {
                         if let Some(s) = decode_pdf_string(item, &encodings, &gs.font_name) {
                             combined.push_str(&s);
-                        } else if let Some(kern) = obj_as_f32(item)
-                            && kern < -180.0
-                        {
-                            combined.push(' ');
+                        } else if let Some(kern) = obj_as_f32(item) {
+                            extra_kern_pt += -kern / 1000.0 * gs.font_size;
+                            if kern < -180.0 {
+                                combined.push(' ');
+                            }
                         }
                     }
                     if !combined.is_empty() {
                         let (x, y, effective_size) = text_origin(&gs);
-                        let est_width = (combined.chars().count() as f32) * effective_size * 0.5;
+                        let est_width = ((combined.chars().count() as f32) * effective_size * 0.55
+                            + extra_kern_pt)
+                            .max(effective_size * 0.3);
                         elements.push(PdeElement::TextRun(TextRun {
                             text: combined,
                             font_name: gs.font_name.clone(),
@@ -204,6 +214,7 @@ pub fn extract_page_pde(doc: &CosDocument, page_number: u32) -> Result<PdePageCo
                             bbox: Rect::new(x, y, x + est_width, y + effective_size),
                             op_index,
                         }));
+                        advance_text_x(&mut gs, est_width);
                     }
                 }
             }
@@ -293,6 +304,12 @@ fn text_origin(gs: &GraphicsState) -> (f32, f32, f32) {
     let m = mul_matrix(gs.text_matrix, gs.ctm);
     let scale_y = (m[2] * m[2] + m[3] * m[3]).sqrt().max(0.01);
     (m[4], m[5], (gs.font_size * scale_y).abs())
+}
+
+fn advance_text_x(gs: &mut GraphicsState, width_user_space: f32) {
+    let m = mul_matrix(gs.text_matrix, gs.ctm);
+    let scale_x = (m[0] * m[0] + m[1] * m[1]).sqrt().max(0.01);
+    gs.text_matrix[4] += width_user_space / scale_x;
 }
 
 fn operands_as_matrix(ops: &[Object]) -> Option<[f32; 6]> {

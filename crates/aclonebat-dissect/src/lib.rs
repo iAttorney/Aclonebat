@@ -157,8 +157,12 @@ pub fn dissect_page(pde: &PdePageContent) -> PageDom {
     });
     let runs: Vec<TextRun> = sorted_runs.into_iter().cloned().collect();
 
-    let gutter = detect_gutter(&runs, pde.media_box);
     let lines = group_runs_into_lines(runs);
+    // Coalesce adjacent inline runs into line segments before gutter detection
+    // so word-level runs inside a single-column paragraph never hallucinate a
+    // column gutter down the middle of the page.
+    let line_segments: Vec<Segment> = lines.iter().flat_map(segments_of).collect();
+    let gutter = detect_gutter(&line_segments, pde.media_box);
 
     // Tables are detected on whole lines first; a clean column gutter may
     // still split the remaining lines into independent column text.
@@ -191,17 +195,15 @@ pub fn dissect_page(pde: &PdePageContent) -> PageDom {
     }
 }
 
-/// Finds a vertical whitespace gutter across the middle of the page.
+/// Finds a vertical whitespace gutter across the middle of the page using
+/// coalesced line segments (never raw word-level runs).
 ///
-/// Candidate gutters are strips between a run's right edge and a run's left
-/// edge inside the middle 40% of the page width. The best candidate is the
-/// one crossed by the fewest runs (full-width headers/footers may cross it),
-/// then the widest, then the closest to the page center. A gutter is accepted
-/// only when at least two runs lie on each side, at least 75% of runs lie
-/// entirely on one side, and the strip is at least 12pt (or 2% of the page
-/// width) wide.
-fn detect_gutter(runs: &[TextRun], media_box: Rect) -> Option<(f32, f32)> {
-    if runs.len() < 4 {
+/// A gutter is accepted only when at least two segments lie strictly on each
+/// side with vertical overlap (true side-by-side columns), at least 75% of
+/// segments lie entirely on one side, and the strip is at least 18pt (or 3%
+/// of the page width) wide.
+fn detect_gutter(segments: &[Segment], media_box: Rect) -> Option<(f32, f32)> {
+    if segments.len() < 4 {
         return None;
     }
     let page_width = media_box.x1 - media_box.x0;
@@ -210,13 +212,14 @@ fn detect_gutter(runs: &[TextRun], media_box: Rect) -> Option<(f32, f32)> {
     }
     let band_lo = media_box.x0 + page_width * 0.30;
     let band_hi = media_box.x0 + page_width * 0.70;
-    let min_width = (page_width * 0.02).max(12.0);
+    let min_width = (page_width * 0.03).max(18.0);
     let center = (media_box.x0 + media_box.x1) / 2.0;
 
     let mut left_edges: Vec<f32> = vec![band_lo];
     left_edges.extend(
-        runs.iter()
-            .map(|run| run.bbox.x1)
+        segments
+            .iter()
+            .map(|seg| seg.bbox.x1)
             .filter(|x| *x >= band_lo && *x <= band_hi),
     );
     left_edges.sort_by(|a, b| a.total_cmp(b));
@@ -224,8 +227,9 @@ fn detect_gutter(runs: &[TextRun], media_box: Rect) -> Option<(f32, f32)> {
 
     let mut right_edges: Vec<f32> = vec![band_hi];
     right_edges.extend(
-        runs.iter()
-            .map(|run| run.bbox.x0)
+        segments
+            .iter()
+            .map(|seg| seg.bbox.x0)
             .filter(|x| *x >= band_lo && *x <= band_hi),
     );
     right_edges.sort_by(|a, b| a.total_cmp(b));
@@ -241,16 +245,29 @@ fn detect_gutter(runs: &[TextRun], media_box: Rect) -> Option<(f32, f32)> {
             let mut left_count = 0usize;
             let mut right_count = 0usize;
             let mut crossings = 0usize;
-            for run in runs {
-                if run.bbox.x1 <= left {
+            let mut left_y_min = f32::INFINITY;
+            let mut left_y_max = f32::NEG_INFINITY;
+            let mut right_y_min = f32::INFINITY;
+            let mut right_y_max = f32::NEG_INFINITY;
+            for seg in segments {
+                if seg.bbox.x1 <= left {
                     left_count += 1;
-                } else if run.bbox.x0 >= right {
+                    left_y_min = left_y_min.min(seg.bbox.y0);
+                    left_y_max = left_y_max.max(seg.bbox.y1);
+                } else if seg.bbox.x0 >= right {
                     right_count += 1;
+                    right_y_min = right_y_min.min(seg.bbox.y0);
+                    right_y_max = right_y_max.max(seg.bbox.y1);
                 } else {
                     crossings += 1;
                 }
             }
-            if left_count < 2 || right_count < 2 || crossings * 4 > runs.len() {
+            let vertical_overlap = left_y_max > right_y_min && right_y_max > left_y_min;
+            if left_count < 2
+                || right_count < 2
+                || !vertical_overlap
+                || crossings * 4 > segments.len()
+            {
                 continue;
             }
             let midpoint_distance = ((left + right) / 2.0 - center).abs();
@@ -341,11 +358,15 @@ fn line_from_runs(mut runs: Vec<TextRun>, zone: Zone) -> Line {
         .reduce(Rect::union)
         .unwrap_or(Rect::new(0.0, 0.0, 0.0, 0.0));
     let source_op_indices = runs.iter().map(|run| run.op_index).collect();
-    let font_name = runs
-        .first()
+    // Pick the character-weighted dominant font style on the line so a
+    // leading superscript or footnote marker does not break paragraph merging.
+    let dominant = runs
+        .iter()
+        .max_by_key(|run| run.text.trim().chars().count());
+    let font_name = dominant
         .map(|run| run.font_name.clone())
         .unwrap_or_default();
-    let font_size = runs.first().map(|run| run.font_size).unwrap_or(12.0);
+    let font_size = dominant.map(|run| run.font_size).unwrap_or(12.0);
     Line {
         runs,
         text,
@@ -358,9 +379,10 @@ fn line_from_runs(mut runs: Vec<TextRun>, zone: Zone) -> Line {
 }
 
 /// Splits one line's runs into horizontally separated segments. A gap wider
-/// than 1.5x the font size (at least 12pt) starts a new segment.
+/// than 2.2x the font size (at least 20pt) starts a new segment so normal
+/// word spacing or justified prose never falsely splits into table columns.
 fn segments_of(line: &Line) -> Vec<Segment> {
-    let gap_threshold = (line.font_size * 1.5).max(12.0);
+    let gap_threshold = (line.font_size * 2.2).max(20.0);
     let mut segments: Vec<Segment> = Vec::new();
     let mut current_runs: Vec<&TextRun> = Vec::new();
     let mut previous_x1: Option<f32> = None;
@@ -713,12 +735,19 @@ fn group_lines_into_blocks(lines: Vec<Line>) -> Vec<DomNode> {
         let can_merge = kind != NodeKind::ListItem
             && open[zone_idx].as_ref().is_some_and(|block| {
                 let gap = block.bbox.y0 - line.bbox.y1;
-                block.kind == kind
+                let same_kind_or_list_cont = block.kind == kind
+                    || (block.kind == NodeKind::ListItem
+                        && kind == NodeKind::Paragraph
+                        && line.bbox.x0 >= block.bbox.x0 - 4.0);
+                let x_overlaps = line.bbox.x0 < block.bbox.x1 + line.font_size * 2.0
+                    && block.bbox.x0 < line.bbox.x1 + line.font_size * 2.0;
+                same_kind_or_list_cont
+                    && x_overlaps
                     && block
                         .style
                         .as_ref()
-                        .is_some_and(|s| (s.font_size - line.font_size).abs() <= 1.0)
-                    && gap <= line.font_size * 1.6
+                        .is_some_and(|s| (s.font_size - line.font_size).abs() <= 1.5)
+                    && gap <= line.font_size * 1.8
                     && gap >= -line.font_size
             });
 
@@ -1084,5 +1113,70 @@ mod tests {
         );
         // Uppercase continuation: hyphen and newline kept.
         assert_eq!(dom.nodes[1].text.as_deref(), Some("A state-\nCapital city"));
+    }
+
+    #[test]
+    fn fragmented_word_runs_in_one_paragraph_stay_single_box() {
+        // Reproduces real PDFs where a single 5-line paragraph is emitted as
+        // many word-level TextRuns with small inter-word gaps across the page
+        // center, a leading superscript, and 1.5x line spacing.
+        let mut elements = Vec::new();
+        let mut op = 0usize;
+        let ys = [700.0f32, 682.0, 664.0, 646.0, 628.0];
+        for (line_idx, &y) in ys.iter().enumerate() {
+            if line_idx == 2 {
+                // Leading smaller superscript should not break paragraph merging.
+                elements.push(text_run("1", 8.0, Rect::new(72.0, y + 3.0, 78.0, y + 11.0), op));
+                op += 1;
+            }
+            let words = [
+                ("This", 80.0, 110.0),
+                ("paragraph", 116.0, 180.0),
+                ("contains", 186.0, 240.0),
+                ("multiple", 246.0, 298.0),
+                ("fragmented", 312.0, 385.0),
+                ("word", 392.0, 425.0),
+                ("runs", 432.0, 465.0),
+                ("across", 472.0, 520.0),
+            ];
+            for (word, x0, x1) in words {
+                elements.push(text_run(word, 12.0, Rect::new(x0, y, x1, y + 12.0), op));
+                op += 1;
+            }
+        }
+
+        let dom = dissect_page(&page(elements));
+        assert_eq!(
+            dom.nodes.len(),
+            1,
+            "single 5-line paragraph must not shatter into multiple boxes: {dom:?}"
+        );
+        assert_eq!(dom.nodes[0].kind, NodeKind::Paragraph);
+    }
+
+    #[test]
+    fn wrapped_list_item_continuation_stays_in_same_list_item() {
+        let elements = vec![
+            text_run(
+                "• First line of a long bullet item",
+                12.0,
+                Rect::new(72.0, 700.0, 340.0, 712.0),
+                0,
+            ),
+            text_run(
+                "wrapped onto the second line cleanly",
+                12.0,
+                Rect::new(84.0, 684.0, 320.0, 696.0),
+                1,
+            ),
+        ];
+
+        let dom = dissect_page(&page(elements));
+        assert_eq!(dom.nodes.len(), 1, "{dom:?}");
+        assert_eq!(dom.nodes[0].kind, NodeKind::ListItem);
+        assert_eq!(
+            dom.nodes[0].text.as_deref(),
+            Some("First line of a long bullet item\nwrapped onto the second line cleanly")
+        );
     }
 }
