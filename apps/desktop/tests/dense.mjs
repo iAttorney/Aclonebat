@@ -119,6 +119,80 @@ try {
     for (const type of ["mousePressed", "mouseReleased"])
       await mouse(type, x, y, { button: "left", clickCount: 1 });
   };
+  // Rapid Box A -> Box B -> Box C switching on the dense page at 300% zoom:
+  // every press must select the new node, load its text into the editor and
+  // finish inside one frame, while the overlay bitmap stays VRAM-bounded.
+  const stageScroll = await evaluate("[el.stageScroll.scrollLeft, el.stageScroll.scrollTop]");
+  await evaluate(`(() => {
+    state.zoom = 3.0;
+    updatePageSize();
+    updateZoomLabel(state.zoom);
+    el.stageScroll.scrollTo(0, 0);
+    paintOverlay();
+    window.switchDurations = [];
+    window.switchCandidates = Array.from(overlayById.keys());
+    window.nextSwitchTarget = () => {
+      const view = el.stageScroll.getBoundingClientRect();
+      const page = canvas.getBoundingClientRect();
+      while (switchCandidates.length) {
+        const id = switchCandidates.shift();
+        const box = id === state.selectedId ? null : overlayById.get(id);
+        if (!box || !nodeCapabilities(box.node).canEditText) continue;
+        const x = page.left + (box.left + box.width / 2) * page.width;
+        const y = page.top + (box.top + box.height / 2) * page.height;
+        if (x < view.left + 4 || x > view.right - 4 || y < view.top + 4 || y > view.bottom - 4) continue;
+        if (document.elementFromPoint(x, y) !== canvas) continue;
+        return [id, x, y, box.node.text];
+      }
+      return [];
+    };
+    window.selectNodeImpl = selectNode;
+    selectNode = (id, options) => {
+      const started = performance.now();
+      const result = selectNodeImpl(id, options);
+      switchDurations.push(performance.now() - started);
+      return result;
+    };
+  })()`);
+  const opened = await evaluate("nextSwitchTarget()");
+  assert.ok(opened.length, "no dense box is clickable at 300% zoom");
+  await click(opened[1], opened[2]);
+  assert.equal(
+    await evaluate(`state.selectedId===${JSON.stringify(opened[0])} && !el.editTextarea.hidden`),
+    true,
+  );
+  const switches = [];
+  for (let i = 0; i < 5; i++) {
+    const target = await evaluate("nextSwitchTarget()");
+    assert.ok(target.length, "ran out of clickable dense boxes");
+    const [id, x, y, text] = target;
+    const before = await evaluate("switchDurations.length");
+    await mouse("mouseMoved", x, y);
+    await mouse("mousePressed", x, y, { button: "left", clickCount: 1 });
+    const [selectedId, value, count, ms] = await evaluate(
+      "[state.selectedId, el.editTextarea.value, switchDurations.length, switchDurations.at(-1) ?? null]",
+    );
+    await mouse("mouseReleased", x, y, { button: "left", clickCount: 1 });
+    switches.push({ id, selected: selectedId === id, value: value === text, ms: count > before ? ms : null });
+  }
+  for (const { id, selected, value, ms } of switches) {
+    assert.equal(selected, true, `${id} was not selected on pointerdown at 300% zoom`);
+    assert.equal(value, true, `${id} text never reached #editTextarea`);
+    assert.ok(ms !== null && ms < 16, `${id} switch took ${ms}ms of JS time`);
+  }
+  const [canvasWidth, canvasHeight] = await evaluate("[canvas.width, canvas.height]");
+  assert.ok(
+    canvasWidth <= 2048 && canvasHeight <= 2048,
+    `#overlayCanvas is ${canvasWidth}x${canvasHeight} at 300% zoom`,
+  );
+  assert.deepEqual(errors, []);
+  await evaluate(`selectNode = selectNodeImpl;
+   clearSelection();
+   state.zoom = 1;
+   updatePageSize();
+   updateZoomLabel(state.zoom);
+   paintOverlay();
+   el.stageScroll.scrollTo(${stageScroll[0]}, ${stageScroll[1]});`);
   const viewport = await evaluate("el.stageScroll.clientHeight");
   await click(x - (240 * 760) / 612, y - (130 * 760) / 612);
   assert.equal(await evaluate('state.selectedId==="N0" && el.editTextarea.hidden'), true);

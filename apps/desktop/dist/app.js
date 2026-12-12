@@ -47,6 +47,9 @@ const el = {
   pageWrap: document.getElementById("pageWrap"),
   pageImage: document.getElementById("pageImage"),
   overlayCanvas: document.getElementById("overlayCanvas"),
+  hoverRing: document.getElementById("hoverRing"),
+  hoverRingLabel: document.getElementById("hoverRingLabel"),
+  selectRing: document.getElementById("selectRing"),
   editPanel: document.getElementById("editPanel"),
   editCloseBtn: document.getElementById("editCloseBtn"),
   editNodeId: document.getElementById("editNodeId"),
@@ -83,6 +86,12 @@ const LOADING_DELAY_MS = 150;
 const MIN_RENDER_DPI = 36;
 const MAX_RENDER_DPI = 600;
 const MAX_RENDER_PIXELS = 40_000_000;
+// The overlay canvas only carries the static X-Ray and search highlights, so a
+// modest backing store is enough at any zoom; hover, selection and drag live in
+// DOM rings and never touch a canvas.
+const MAX_OVERLAY_DIM = 2048;
+// A single-line textarea of this length or less always fits its comfort height.
+const SINGLE_LINE_TEXT_MAX = 40;
 const DRAG_THRESHOLD_PX = 2;
 const DEMO_SOURCE_PATH = "C:\\Demo\\quarterly-report.pdf";
 const OVERWRITE_REFUSAL_PREFIX = "Refusing to overwrite the original PDF";
@@ -142,8 +151,6 @@ let paletteItems = [];
 let dragState = null;
 // Active zoom gesture (CSS transform preview), committed after an idle delay.
 let zoomGesture = null;
-// A drag can emit one click on release. A new press always starts fresh.
-let suppressDragClick = false;
 
 // Rendered element lookup, rebuilt with the overlays / tree.
 const overlayById = new Map();
@@ -671,7 +678,7 @@ function renderDomViews() {
 
 function resyncHighlights() {
   renderedSelectionId = null;
-  renderedSearch = { ids: new Set(), activeId: null };
+  setRenderedSearch(new Set(), null);
   syncSelection();
   syncSearchHighlights();
 }
@@ -682,7 +689,6 @@ function resyncHighlights() {
 
 const canvas = el.overlayCanvas;
 const overlayContext = canvas.getContext("2d");
-const background = new OffscreenCanvas(1, 1);
 const colors = {
   heading: "#f5a524", paragraph: "#5b8cff", list_item: "#5cc78f",
   image: "#b18cff", table: "#8f9bb3", table_cell: "#8f9bb3", graphic: "#4fc4cf",
@@ -691,8 +697,15 @@ let hitBoxes = [];
 let hovered = null;
 let overlayWidth = 1;
 let overlayHeight = 1;
-// Restore only the pixels touched by the last hover, selection and drag.
-const dirtyRects = [];
+// The static layer is only redrawn when its inputs change; hovering, selecting
+// and dragging never invalidate it.
+let overlayPaintSignature = "";
+let searchPaintSeq = 0;
+
+function setRenderedSearch(ids, activeId) {
+  renderedSearch = { ids, activeId };
+  searchPaintSeq += 1;
+}
 
 function buildOverlays() {
   cancelBoxDrag();
@@ -707,24 +720,41 @@ function buildOverlays() {
     });
   }
   hitBoxes = Array.from(overlayById.values()).sort((a, b) => a.area - b.area);
+  paintOverlay();
+  syncHoverRing();
+  syncSelectRing();
 }
 
-// Cache the dense layer once per geometry, mode or search change.
-function paintBackground() {
+// Static layer only: X-Ray boxes and search highlights, repainted on geometry,
+// mode or search changes. Hover, selection and drag are DOM rings.
+function paintOverlay() {
   const geo = pageGeometry(state.dom);
-  overlayWidth = Math.round(BASE_PAGE_WIDTH * state.zoom);
-  overlayHeight = overlayWidth * geo.displayHeight / geo.displayWidth;
-  const ratio = Math.min(devicePixelRatio, Math.sqrt(MAX_RENDER_PIXELS / (overlayWidth * overlayHeight)),
-    16384 / Math.max(overlayWidth, overlayHeight));
+  overlayWidth = Math.max(1, Math.round(BASE_PAGE_WIDTH * state.zoom));
+  overlayHeight = Math.max(1, Math.round(overlayWidth * geo.displayHeight / geo.displayWidth));
+  // Cap the backing store: the boxes are static, so a soft 2048px edge is
+  // invisible while hundreds of MB of VRAM stay unallocated at high zoom.
+  const ratio = Math.min(
+    window.devicePixelRatio || 1,
+    MAX_OVERLAY_DIM / Math.max(overlayWidth, overlayHeight)
+  );
   const width = Math.max(1, Math.round(overlayWidth * ratio));
   const height = Math.max(1, Math.round(overlayHeight * ratio));
-  if (canvas.width !== width || canvas.height !== height) {
-    canvas.width = background.width = width;
-    canvas.height = background.height = height;
+  const signature = [
+    state.domRevision, searchPaintSeq, width, height,
+    state.xray ? 1 : 0, state.moveMode ? 1 : 0,
+  ].join("|");
+  if (signature === overlayPaintSignature && canvas.width === width && canvas.height === height) {
+    return;
   }
-  const ctx = background.getContext("2d");
-  ctx.setTransform(width / overlayWidth, 0, 0, height / overlayHeight, 0, 0);
-  ctx.clearRect(0, 0, overlayWidth, overlayHeight);
+  overlayPaintSignature = signature;
+  if (canvas.width !== width || canvas.height !== height) {
+    canvas.width = width;
+    canvas.height = height;
+  }
+  const ctx = overlayContext;
+  ctx.setTransform(1, 0, 0, 1, 0, 0);
+  ctx.clearRect(0, 0, width, height);
+  ctx.scale(width / overlayWidth, height / overlayHeight);
   if (state.xray || state.moveMode) {
     for (let i = hitBoxes.length - 1; i >= 0; i--) {
       const box = hitBoxes[i];
@@ -739,30 +769,14 @@ function paintBackground() {
     drawBox(ctx, overlayById.get(id), "#e5ac00", "52", 1);
   }
   drawBox(ctx, overlayById.get(renderedSearch.activeId), "#e36c00", "59", 2);
-  dirtyRects.length = 0;
-  dirtyRects.push([0, 0, width, height]);
-  paintOverlay();
 }
 
-function markDirty(x, y, width, height) {
-  const sx = canvas.width / overlayWidth;
-  const sy = canvas.height / overlayHeight;
-  const left = Math.max(0, Math.floor(x * sx) - 3);
-  const top = Math.max(0, Math.floor(y * sy) - 3);
-  const right = Math.min(canvas.width, Math.ceil((x + width) * sx) + 3);
-  const bottom = Math.min(canvas.height, Math.ceil((y + height) * sy) + 3);
-  const w = right - left;
-  const h = bottom - top;
-  if (w > 0 && h > 0) dirtyRects.push([left, top, w, h]);
-}
-
-function drawBox(ctx, box, color, alpha, stroke, dx = 0, dy = 0) {
+function drawBox(ctx, box, color, alpha, stroke) {
   if (!box) return;
-  const x = box.left * overlayWidth + dx;
-  const y = box.top * overlayHeight + dy;
+  const x = box.left * overlayWidth;
+  const y = box.top * overlayHeight;
   const w = box.width * overlayWidth;
   const h = box.height * overlayHeight;
-  if (ctx === overlayContext) markDirty(x - stroke, y - stroke, w + 2 * stroke, h + 2 * stroke);
   ctx.fillStyle = color + alpha;
   ctx.strokeStyle = color;
   ctx.lineWidth = stroke;
@@ -772,34 +786,49 @@ function drawBox(ctx, box, color, alpha, stroke, dx = 0, dy = 0) {
   ctx.setLineDash([]);
 }
 
-function paintOverlay() {
-  const ctx = overlayContext;
-  ctx.resetTransform();
-  for (const rect of dirtyRects) {
-    ctx.clearRect(...rect);
-    ctx.drawImage(background, ...rect, ...rect);
+// Size `ring` to `box`, which is expressed as fractions of the page. Hidden
+// when there is nothing to show. Returns whether the ring is visible.
+function placeRing(ring, box) {
+  if (!box) {
+    ring.hidden = true;
+    return false;
   }
-  dirtyRects.length = 0;
-  ctx.scale(canvas.width / overlayWidth, canvas.height / overlayHeight);
-  const selected = overlayById.get(state.selectedId);
-  drawBox(ctx, selected, "#245add", "20", 2);
-  if (dragState) {
-    drawBox(ctx, overlayById.get(dragState.nodeId), "#225aea", "48", 2, dragState.dx, dragState.dy);
-  } else if (hovered) {
-    drawBox(ctx, hovered, "#608cda", "0c", 1);
+  ring.hidden = false;
+  ring.style.left = toPercent(box.left);
+  ring.style.top = toPercent(box.top);
+  ring.style.width = toPercent(box.width);
+  ring.style.height = toPercent(box.height);
+  return true;
+}
+
+// Hover outline plus the X-Ray / Move node label.
+function syncHoverRing() {
+  const box = dragState ? null : hovered;
+  if (!placeRing(el.hoverRing, box)) {
+    el.hoverRingLabel.hidden = true;
+    return;
   }
-  const label = hovered ?? selected;
-  if (label && (state.xray || state.moveMode) && !dragState) {
-    const x = label.left * overlayWidth;
-    const y = Math.max(14, label.top * overlayHeight);
-    ctx.font = "11px monospace";
-    ctx.fillStyle = "#20283b";
-    const width = ctx.measureText(label.node.id).width + 6;
-    markDirty(x, y - 14, width, 14);
-    ctx.fillRect(x, y - 14, width, 14);
-    ctx.fillStyle = "white";
-    ctx.fillText(label.node.id, x + 3, y - 3);
+  const showLabel = state.xray || state.moveMode;
+  el.hoverRingLabel.hidden = !showLabel;
+  if (!showLabel) return;
+  el.hoverRingLabel.textContent = box.node.id;
+  // Keep the label inside the page when the box sits at the very top.
+  el.hoverRingLabel.style.top = box.top * overlayHeight < 18 ? "0px" : "";
+}
+
+// Selected box outline, or the Move-mode drag preview while dragging.
+function syncSelectRing() {
+  const dragging = Boolean(dragState && dragState.moved);
+  const box = dragging ? overlayById.get(dragState.nodeId) : overlayById.get(state.selectedId);
+  if (!placeRing(el.selectRing, box)) {
+    el.selectRing.classList.remove("select-ring--dragging");
+    el.selectRing.style.transform = "";
+    return;
   }
+  el.selectRing.classList.toggle("select-ring--dragging", dragging);
+  el.selectRing.style.transform = dragging
+    ? `translate3d(${dragState.dx}px, ${dragState.dy}px, 0)`
+    : "";
 }
 
 function hitTest(event) {
@@ -824,23 +853,33 @@ function setHover(box) {
   const caps = nodeCapabilities(box?.node);
   canvas.style.cursor = !box ? "" : state.moveMode && caps.canMove ? "grab"
     : caps.canEditText ? "text" : "pointer";
-  paintOverlay();
+  syncHoverRing();
 }
 
 function onOverlayClick(event) {
-  if (suppressDragClick) {
-    suppressDragClick = false;
-    return;
-  }
   const box = hitTest(event);
-  if (box) selectNode(box.node.id);
+  const id = box ? box.node.id : null;
+  // The press already selected this box (or started a Move drag), so its
+  // trailing click is a no-op instead of re-running the selection. Nothing here
+  // relies on the click arriving: cancelling pointerdown suppresses it.
+  if (id === state.selectedId) return;
+  if (box) selectNode(id);
   else clearSelection();
 }
 
+// Direct Edit selects on press, so Box A -> Box B switches in one frame instead
+// of waiting for pointerup + click. Move mode starts its drag here instead.
 function onOverlayPointerDown(event) {
-  suppressDragClick = false;
   const box = hitTest(event);
-  if (box && state.moveMode) startBoxDrag(event, box.node);
+  if (box && state.moveMode) {
+    startBoxDrag(event, box.node);
+    return;
+  }
+  if (event.button !== 0) return;
+  // Keeps the focused textarea from blurring and refocusing on the next click.
+  event.preventDefault();
+  if (box) selectNode(box.node.id);
+  else clearSelection();
 }
 
 function revealBox(id) {
@@ -857,7 +896,8 @@ function setXray(enabled, options = {}) {
   state.xray = enabled;
   el.xrayBtn.setAttribute("aria-pressed", String(enabled));
   document.getElementById("editMode").textContent = enabled ? "X-Ray" : "Direct Edit";
-  paintBackground();
+  paintOverlay();
+  syncHoverRing();
   if (options.announce !== false) {
     setStatus(enabled ? "X-Ray overlay on. Press X to toggle it." : "X-Ray overlay off. Press X to turn it back on.");
   }
@@ -868,36 +908,46 @@ function toggleXray() {
 }
 
 function syncSelection() {
-  if (renderedSelectionId === state.selectedId) return;
-  treeRowById.get(renderedSelectionId)?.classList.remove("tree-row--selected");
-  treeRowById.get(state.selectedId)?.classList.add("tree-row--selected");
-  renderedSelectionId = state.selectedId;
-  paintOverlay();
+  if (renderedSelectionId !== state.selectedId) {
+    treeRowById.get(renderedSelectionId)?.classList.remove("tree-row--selected");
+    treeRowById.get(state.selectedId)?.classList.add("tree-row--selected");
+    renderedSelectionId = state.selectedId;
+  }
+  syncSelectRing();
 }
 
 function selectNode(id, options = {}) {
   const node = findNode(id);
   if (!node) return;
+  // revealBox scrolls the stage, so it runs before the geometry reads below.
   if (options.scrollOverlay) revealBox(id);
+
   const box = overlayById.get(id);
   const caps = nodeCapabilities(node);
-  const edit = box && caps.canEditText && !state.moveMode;
-  if (edit) positionEditor(box);
+  const edit = Boolean(box && caps.canEditText && !state.moveMode);
+  // Single read phase: the page and viewport rects are captured before any of
+  // the writes below invalidate layout.
+  const layout = edit ? measureEditor() : null;
+
   state.selectedId = id;
   syncSelection();
+  el.editPanel.hidden = el.editTextarea.hidden = !edit;
+
   const tableId = tableIdForCell(id);
   if (tableId && !state.inspectorCollapsed && collapsedTables.has(tableId)) {
     setTableExpanded(tableId, true);
   }
-  el.editPanel.hidden = el.editTextarea.hidden = !edit;
+
   if (!edit) {
     setStatus(caps.note || id);
     return;
   }
+
   el.editNodeId.textContent = id + " · " + fontStyleLabel(node);
   el.editNodeId.title = el.editNodeId.textContent;
   el.editReport.hidden = true;
   el.editTextarea.value = node.text;
+  writeEditorLayout(box, layout);
   autoSizeEditTextarea();
   updateEditActionButtons();
   el.editTextarea.focus({ preventScroll: true });
@@ -905,17 +955,35 @@ function selectNode(id, options = {}) {
   el.editTextarea.setSelectionRange(end, end);
 }
 
+// Reads scrollHeight only for text that can actually wrap; a short single line
+// always fits the measured comfort height, so it costs zero reflow.
 function autoSizeEditTextarea() {
-  if (el.editTextarea.hidden) return;
-  const minH = Number(el.editTextarea.dataset.minHeight) || 34;
-  el.editTextarea.style.height = minH + "px";
-  el.editTextarea.style.height = Math.max(minH, el.editTextarea.scrollHeight) + "px";
+  const textarea = el.editTextarea;
+  if (textarea.hidden) return;
+  const minH = Number(textarea.dataset.minHeight) || 34;
+  const value = textarea.value;
+  textarea.style.height = minH + "px";
+  if (value.length <= SINGLE_LINE_TEXT_MAX && !value.includes("\n")) return;
+  textarea.style.height = Math.max(minH, textarea.scrollHeight) + "px";
+}
+
+// DOM reads for the inline editor, done once before any style writes.
+function measureEditor() {
+  return {
+    page: canvas.getBoundingClientRect(),
+    view: el.stageScroll.getBoundingClientRect(),
+  };
 }
 
 function positionEditor(box = overlayById.get(state.selectedId)) {
   if (!box) return;
-  const page = canvas.getBoundingClientRect();
-  const view = el.stageScroll.getBoundingClientRect();
+  writeEditorLayout(box, measureEditor());
+}
+
+// Style writes only. `layout` comes from measureEditor() before the write.
+function writeEditorLayout(box, layout) {
+  if (!box || !layout) return;
+  const { page, view } = layout;
   const left = page.left - view.left + box.left * page.width;
   const top = page.top - view.top + box.top * page.height;
   const bottom = top + box.height * page.height;
@@ -932,10 +1000,12 @@ function positionEditor(box = overlayById.get(state.selectedId)) {
   const sideways = geo.rotation === 90 || geo.rotation === 270;
   const rawWidth = sideways ? box.height * overlayHeight : box.width * overlayWidth;
   const rawHeight = sideways ? box.width * overlayWidth : box.height * overlayHeight;
-  const naturalFont = size > 0 ? size * scale : rawHeight / Math.max(1, box.node.text.split("\n").length);
+  const naturalFont = size > 0 ? size * scale : rawHeight / Math.max(1, String(box.node.text ?? "").split("\n").length);
   const font = Math.max(12, Math.min(26, naturalFont));
-  const width = Math.min(overlayWidth - 8, Math.max(rawWidth + 12, 200));
-  const height = Math.max(rawHeight + 10, Math.ceil(font * 1.45) + 10, 34);
+  // The editor covers exactly the text box it edits (a wider box would swallow
+  // presses on the neighbouring blocks), with a floor of one readable line.
+  const width = Math.max(1, Math.min(overlayWidth - 8, rawWidth));
+  const height = Math.max(Math.ceil(font * 1.3), Math.min(overlayHeight - 8, rawHeight));
   el.editTextarea.dataset.minHeight = String(height);
   const centerX = Math.max(width / 2 + 4, Math.min(overlayWidth - width / 2 - 4, (box.left + box.width / 2) * overlayWidth));
   const centerY = Math.max(height / 2 + 4, Math.min(overlayHeight - height / 2 - 4, (box.top + box.height / 2) * overlayHeight));
@@ -972,7 +1042,8 @@ function setMoveMode(active) {
   clearSelection();
   setHover(null);
   state.moveMode = active;
-  paintBackground();
+  paintOverlay();
+  syncHoverRing();
   el.moveBtn.setAttribute("aria-pressed", String(active));
   el.pageWrap.classList.toggle("is-move-mode", active);
 
@@ -1036,7 +1107,7 @@ function onBoxDragMove(event) {
   }
   if (dragState.moved) {
     // Screen-space preview only; the PDF coordinates are computed on release.
-    paintOverlay();
+    syncSelectRing();
   }
 }
 
@@ -1045,11 +1116,11 @@ async function endBoxDrag(event, commit) {
   const drag = dragState;
   dragState = null;
   canvas.style.cursor = "grab";
-  paintOverlay();
+  syncSelectRing();
+  syncHoverRing();
   if (canvas.hasPointerCapture(event.pointerId)) canvas.releasePointerCapture(event.pointerId);
   if (!drag.moved) return;
 
-  suppressDragClick = true;
   if (!commit) return;
   await moveNode(drag);
 }
@@ -1059,7 +1130,8 @@ function cancelBoxDrag() {
   if (canvas.hasPointerCapture(dragState.pointerId)) canvas.releasePointerCapture(dragState.pointerId);
   dragState = null;
   canvas.style.cursor = "";
-  paintOverlay();
+  syncSelectRing();
+  syncHoverRing();
 }
 
 async function moveNode(drag) {
@@ -1321,12 +1393,11 @@ function syncSearchHighlights() {
   const hit = currentSearchHit();
   const activeId = hit && hit.page_number === state.page ? hit.node_id : null;
 
-  renderedSearch = { ids, activeId };
+  setRenderedSearch(ids, activeId);
   for (const [id, row] of treeRowById) {
     row.classList.toggle("tree-row--search-match", ids.has(id));
   }
-  paintBackground();
-}
+  paintOverlay();}
 
 function updateSearchControls() {
   const hasDoc = Boolean(state.info);
@@ -1781,7 +1852,7 @@ function commitZoom() {
   el.stageScroll.scrollLeft += rect.left + gesture.originX * scale - gesture.anchorX;
   el.stageScroll.scrollTop += rect.top + gesture.originY * scale - gesture.anchorY;
 
-  paintBackground();
+  paintOverlay();
   repositionEditor();
   renderCurrentPage();
 }
@@ -2557,15 +2628,17 @@ function renderDemoPagePng(page, dpi) {
   ctx.textBaseline = "bottom";
   ctx.fillText(`Page ${page} (demo render, ${Math.round(Number(dpi) || 144)} dpi)`, (geo.width - 230) * scale, height - 12 * scale);
 
-  return new Promise((resolve, reject) => {
-    canvas.toBlob((blob) => {
-      if (blob) {
-        resolve(blob);
-      } else {
-        reject(new Error("Could not encode the demo page as PNG."));
-      }
-    }, "image/png");
-  });
+  // Encode synchronously: toBlob's callback is dispatched on a background task
+  // that can be starved in a headless/idle web view, which would leave the demo
+  // render pending forever. A data URL always completes on this task.
+  const pngUrl = canvas.toDataURL("image/png");
+  const base64 = pngUrl.slice(pngUrl.indexOf(",") + 1);
+  const binary = atob(base64);
+  const bytes = new Uint8Array(binary.length);
+  for (let index = 0; index < binary.length; index++) {
+    bytes[index] = binary.charCodeAt(index);
+  }
+  return new Blob([bytes], { type: "image/png" });
 }
 
 function drawDemoBarChart(ctx, x, y, width, height, scale) {
@@ -2658,7 +2731,7 @@ function wireEvents() {
   el.stageScroll.addEventListener("scroll", repositionEditor);
   new ResizeObserver(repositionEditor).observe(el.stageScroll);
   window.addEventListener("resize", () => {
-    if (state.dom) paintBackground();
+    if (state.dom) paintOverlay();
     firstRow = -1;
     renderTreeWindow();
   });

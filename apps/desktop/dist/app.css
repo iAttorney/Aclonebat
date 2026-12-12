@@ -506,6 +506,48 @@ button:disabled {
   touch-action: none;
 }
 
+/* Hover and selection are plain absolutely positioned boxes sized in percent of
+   the page, so hovering and moving the selection between boxes costs two style
+   writes and never re-rasterizes the overlay canvas. */
+.hover-ring,
+.select-ring {
+  position: absolute;
+  z-index: 1;
+  pointer-events: none;
+  border-radius: 2px;
+  box-sizing: border-box;
+}
+
+.hover-ring {
+  border: 1px solid rgba(96, 140, 218, 0.85);
+  background: rgba(96, 140, 218, 0.05);
+}
+
+.select-ring {
+  border: 2px solid #245add;
+  background: rgba(36, 90, 221, 0.08);
+}
+
+.select-ring--dragging {
+  border-color: #225aea;
+  background: rgba(34, 90, 234, 0.22);
+}
+
+.ring-label {
+  position: absolute;
+  left: -1px;
+  top: -17px;
+  max-width: 100%;
+  padding: 0 4px;
+  font: 11px/15px ui-monospace, SFMono-Regular, Consolas, monospace;
+  color: #ffffff;
+  background: #20283b;
+  border-radius: 2px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
 #editTextarea {
   position: absolute;
   z-index: 2;
