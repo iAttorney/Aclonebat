@@ -194,8 +194,11 @@ fn parse_tsv_output(tsv: &str) -> Vec<OcrWord> {
 }
 
 /// Converts OCR words (top-left pixel boxes over a page image that spans
-/// `media_box` exactly) into Semantic DOM nodes in bottom-left PDF
-/// user space.
+/// `media_box` exactly with no rotation) into Semantic DOM nodes in
+/// bottom-left PDF user space.
+///
+/// This is [`ocr_words_to_dom_nodes_in_view`] with `rotation = 0`; use that
+/// function when the page has a CropBox or a `/Rotate` value.
 ///
 /// Each word becomes a [`NodeKind::Paragraph`] node with id
 /// `p{page_number}/ocr{idx}`, where `idx` is the word's index in `words`.
@@ -207,29 +210,64 @@ pub fn ocr_words_to_dom_nodes(
     img_height: u32,
     words: &[OcrWord],
 ) -> Vec<DomNode> {
-    let media_width = media_box.x1 - media_box.x0;
-    let media_height = media_box.y1 - media_box.y0;
-    if img_width == 0 || img_height == 0 || media_width <= 0.0 || media_height <= 0.0 {
+    ocr_words_to_dom_nodes_in_view(page_number, media_box, 0, img_width, img_height, words)
+}
+
+/// Maps a point given in rendered-image points (`dx` right, `dy` down from
+/// the top-left of the displayed image) back to PDF user space.
+fn user_corner(view_box: Rect, rotation: u16, dx: f32, dy: f32) -> (f32, f32) {
+    match rotation {
+        90 => (view_box.x0 + dy, view_box.y0 + dx),
+        180 => (view_box.x1 - dx, view_box.y0 + dy),
+        270 => (view_box.x1 - dy, view_box.y1 - dx),
+        _ => (view_box.x0 + dx, view_box.y1 - dy),
+    }
+}
+
+/// Converts OCR words (top-left pixel boxes over a page image rendered over
+/// `view_box` with the page's `/Rotate` applied clockwise) into Semantic DOM
+/// nodes in bottom-left PDF user space.
+///
+/// A 90 or 270 degree rotation swaps the rendered image's width and height, so
+/// each axis is scaled by the displayed extent it covers. Unsupported
+/// rotations are treated as `0`. Each word becomes a
+/// [`NodeKind::Paragraph`] node with id `p{page_number}/ocr{idx}`; returns no
+/// nodes when the image dimensions or the view box are empty.
+pub fn ocr_words_to_dom_nodes_in_view(
+    page_number: u32,
+    view_box: Rect,
+    rotation: u16,
+    img_width: u32,
+    img_height: u32,
+    words: &[OcrWord],
+) -> Vec<DomNode> {
+    let view_width = view_box.x1 - view_box.x0;
+    let view_height = view_box.y1 - view_box.y0;
+    if img_width == 0 || img_height == 0 || view_width <= 0.0 || view_height <= 0.0 {
         return Vec::new();
     }
-    let scale_x = media_width / img_width as f32;
-    let scale_y = media_height / img_height as f32;
+    let rotation = rotation % 360;
+    let swapped = rotation == 90 || rotation == 270;
+    let display_width = if swapped { view_height } else { view_width };
+    let display_height = if swapped { view_width } else { view_height };
+    let scale_x = display_width / img_width as f32;
+    let scale_y = display_height / img_height as f32;
 
     words
         .iter()
         .enumerate()
         .map(|(idx, word)| {
-            let pdf_x0 = media_box.x0 + word.px_x as f32 * scale_x;
-            let pdf_x1 = media_box.x0 + (word.px_x as f32 + word.px_w as f32) * scale_x;
-            // Pixel Y grows downward from the top; PDF Y grows upward
-            // from the bottom, so the word's top pixel edge maps to the
-            // rect's upper (`y1`) edge.
-            let pdf_y1 = media_box.y1 - word.px_y as f32 * scale_y;
-            let pdf_y0 = media_box.y1 - (word.px_y as f32 + word.px_h as f32) * scale_y;
+            let (dx0, dy0) = (word.px_x as f32 * scale_x, word.px_y as f32 * scale_y);
+            let (dx1, dy1) = (
+                (word.px_x as f32 + word.px_w as f32) * scale_x,
+                (word.px_y as f32 + word.px_h as f32) * scale_y,
+            );
+            let (ax, ay) = user_corner(view_box, rotation, dx0, dy0);
+            let (bx, by) = user_corner(view_box, rotation, dx1, dy1);
             DomNode {
                 id: format!("p{page_number}/ocr{idx}"),
                 kind: NodeKind::Paragraph,
-                bbox: Rect::new(pdf_x0, pdf_y0, pdf_x1, pdf_y1),
+                bbox: Rect::new(ax.min(bx), ay.min(by), ax.max(bx), ay.max(by)),
                 text: Some(word.text.clone()),
                 cells: None,
                 style: None,
@@ -394,6 +432,39 @@ mod tests {
         }];
         assert!(ocr_words_to_dom_nodes(1, media_box(), 0, 792, &words).is_empty());
         assert!(ocr_words_to_dom_nodes(1, media_box(), 612, 0, &words).is_empty());
+        let empty_view = Rect::new(10.0, 10.0, 10.0, 10.0);
+        assert!(ocr_words_to_dom_nodes_in_view(1, empty_view, 0, 612, 792, &words).is_empty());
+    }
+
+    #[test]
+    fn ocr_word_coordinates_map_back_from_a_rotated_crop_box() {
+        // A 200x100pt CropBox rotated 90 degrees renders as a 100x200 image,
+        // so the pixel axes are swapped relative to user space.
+        let view = Rect::new(100.0, 200.0, 300.0, 300.0);
+        let words = vec![OcrWord {
+            text: "A".to_string(),
+            px_x: 0,
+            px_y: 0,
+            px_w: 100,
+            px_h: 50,
+            confidence: 1.0,
+        }];
+        let nodes = ocr_words_to_dom_nodes_in_view(4, view, 90, 100, 200, &words);
+        // Image top-left maps to the CropBox bottom-left: user +y runs along
+        // the image's +x, user +x along the image's +y.
+        assert_eq!(nodes[0].bbox, Rect::new(100.0, 200.0, 150.0, 300.0));
+
+        let nodes = ocr_words_to_dom_nodes_in_view(4, view, 180, 200, 100, &words);
+        // Half-turned: the image top-left maps to the CropBox top-right.
+        assert_eq!(nodes[0].bbox, Rect::new(200.0, 200.0, 300.0, 250.0));
+
+        let nodes = ocr_words_to_dom_nodes_in_view(4, view, 270, 100, 200, &words);
+        assert_eq!(nodes[0].bbox, Rect::new(250.0, 200.0, 300.0, 300.0));
+
+        // Unknown rotations fall back to the unrotated mapping.
+        let plain = ocr_words_to_dom_nodes_in_view(4, view, 0, 200, 100, &words);
+        let wrapped = ocr_words_to_dom_nodes_in_view(4, view, 360, 200, 100, &words);
+        assert_eq!(plain[0].bbox, wrapped[0].bbox);
     }
 
     #[test]

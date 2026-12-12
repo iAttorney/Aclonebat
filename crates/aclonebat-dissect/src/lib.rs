@@ -1,6 +1,33 @@
-use aclonebat_pde::{PdeElement, PdePageContent, Rect, TextRun};
+//! Dissection of raw PDE elements into an addressable Semantic DOM.
+//!
+//! The pipeline is:
+//! 1. [rules](rules) classify painted paths into axis-aligned rules, which act
+//!    as hard barriers for text grouping.
+//! 2. [tables] turns ruled grids into `Table` nodes (with `TableCell` children)
+//!    and detects whitespace-aligned tables that tolerate wrapped cells.
+//! 3. [lines] groups the leftover runs into baseline-aligned lines, whose
+//!    segments are computed once and reused for gutter detection and splitting.
+//! 4. Remaining lines become heading/paragraph/list blocks.
+//! 5. [graphics] aggregates leftover paths into a bounded number of `Graphic`
+//!    nodes.
+//! 6. Boxes are clamped, de-overlapped, ordered in reading order and addressed.
+
+mod graphics;
+mod lines;
+mod rules;
+mod tables;
+
+use aclonebat_pde::{PathElement, PdeElement, PdePageContent, Rect, TextRun};
 use rstar::{AABB, RTree, RTreeObject};
 use serde::{Deserialize, Serialize};
+
+use crate::graphics::{graphic_nodes, is_page_background};
+use crate::lines::{
+    Line, Segment, Zone, detect_gutter, group_runs_into_lines, sort_reading_order,
+    split_line_at_rules, split_line_by_gutter, zone_for_bbox,
+};
+use crate::rules::{Rules, path_is_rule};
+use crate::tables::{extract_ruled_tables, extract_whitespace_tables};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -31,6 +58,8 @@ pub struct DomNode {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cells: Option<Vec<Vec<String>>>,
     pub style: Option<TextStyle>,
+    /// Content-stream operators behind this node. Empty for content drawn
+    /// inside Form XObjects: it is visible but read-only through page ops.
     pub source_op_indices: Vec<usize>,
 }
 
@@ -44,6 +73,28 @@ pub struct PageDom {
     #[serde(default)]
     pub rotation: u16,
     pub nodes: Vec<DomNode>,
+}
+
+/// A top-level node plus the children that must stay directly behind it in
+/// reading order (table cells follow their table).
+#[derive(Debug)]
+pub(crate) struct NodeGroup {
+    pub node: DomNode,
+    pub children: Vec<DomNode>,
+}
+
+impl NodeGroup {
+    fn leaf(node: DomNode) -> Self {
+        Self {
+            node,
+            children: Vec::new(),
+        }
+    }
+
+    /// The node followed by its children.
+    fn into_nodes(self) -> impl Iterator<Item = DomNode> {
+        std::iter::once(self.node).chain(self.children)
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -91,41 +142,32 @@ impl PageSpatialIndex {
     }
 }
 
-/// Horizontal zone of a run or node relative to a detected column gutter.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Zone {
-    Left,
-    Right,
-    Spanning,
+/// Minimal union-find over dense indices.
+pub(crate) struct UnionFind {
+    parent: Vec<usize>,
 }
 
-impl Zone {
-    fn index(self) -> usize {
-        match self {
-            Zone::Left => 0,
-            Zone::Spanning => 1,
-            Zone::Right => 2,
+impl UnionFind {
+    pub fn new(len: usize) -> Self {
+        Self {
+            parent: (0..len).collect(),
         }
     }
-}
 
-/// A baseline-aligned group of text runs (before column splitting).
-#[derive(Debug, Clone)]
-struct Line {
-    runs: Vec<TextRun>,
-    text: String,
-    bbox: Rect,
-    font_name: String,
-    font_size: f32,
-    source_op_indices: Vec<usize>,
-    zone: Zone,
-}
+    pub fn find(&mut self, mut idx: usize) -> usize {
+        while self.parent[idx] != idx {
+            self.parent[idx] = self.parent[self.parent[idx]];
+            idx = self.parent[idx];
+        }
+        idx
+    }
 
-/// A horizontally separated piece of a line: a table cell candidate.
-#[derive(Debug, Clone)]
-struct Segment {
-    text: String,
-    bbox: Rect,
+    pub fn union(&mut self, a: usize, b: usize) {
+        let (root_a, root_b) = (self.find(a), self.find(b));
+        if root_a != root_b {
+            self.parent[root_a.max(root_b)] = root_a.min(root_b);
+        }
+    }
 }
 
 /// Fraction of the smaller box's area that must be covered before two text
@@ -138,493 +180,411 @@ const TRIM_HORIZONTAL_OVERLAP_RATIO: f32 = 0.4;
 const TRIM_INSET: f32 = 0.5;
 /// Minimum height a box keeps after trimming; smaller boxes are left alone.
 const MIN_TRIMMED_HEIGHT: f32 = 4.0;
+/// Lines at or above this font size (pt) become headings.
+const HEADING_MIN_FONT_SIZE: f32 = 16.0;
+/// How far a wrapped list-item line may be indented from its first line (pt).
+const LIST_CONTINUATION_INDENT: f32 = 4.0;
 
 /// Dissects raw PDE elements into an addressable Semantic DOM (`PageDom`).
 ///
-/// Groups baseline-aligned text runs into lines, detects aligned tabular
-/// regions and list items, merges wrapped lines into paragraphs/headings
-/// (joining hyphenated words), clamps and de-overlaps the resulting boxes,
-/// and orders nodes in reading order. When the page cleanly splits into two
+/// Ruled-table grids become `Table` nodes followed by their `TableCell`
+/// children, whitespace-aligned tables are detected from line segments, and
+/// the remaining lines are merged into heading/paragraph/list blocks
+/// (joining hyphenated words). Axis-aligned rules from paths are hard
+/// barriers: text never crosses a rule into another block. Leftover paths
+/// aggregate into a bounded set of `Graphic` nodes; full-page background
+/// fills are dropped.
+///
+/// Boxes are then clamped into the media box, deeply overlapping text blocks
+/// are merged, vertically overlapping flow boxes are trimmed apart, and nodes
+/// are ordered in reading order. When the page cleanly splits into two
 /// columns at a whitespace gutter, left-column nodes precede right-column
 /// nodes; full-width headers/footers keep their natural top/bottom position.
+/// Paths never enlarge a text box, and form-derived nodes carry no op indices
+/// because they are read-only through the page's content stream.
 pub fn dissect_page(pde: &PdePageContent) -> PageDom {
-    let mut sorted_runs: Vec<&TextRun> = Vec::new();
-    let mut nodes: Vec<DomNode> = Vec::new();
+    let mut runs: Vec<&TextRun> = Vec::new();
+    let mut paths: Vec<&PathElement> = Vec::new();
+    let mut images: Vec<NodeGroup> = Vec::new();
 
-    for elem in &pde.elements {
-        match elem {
-            PdeElement::TextRun(run) => sorted_runs.push(run),
-            PdeElement::Path(_) => {}
-            PdeElement::Image(img) => {
-                nodes.push(DomNode {
-                    id: String::new(),
-                    kind: NodeKind::Image,
-                    bbox: img.bbox,
-                    text: None,
-                    cells: None,
-                    style: None,
-                    source_op_indices: vec![img.op_index],
-                });
-            }
+    for element in &pde.elements {
+        match element {
+            PdeElement::TextRun(run) => runs.push(run),
+            PdeElement::Path(path) => paths.push(path),
+            PdeElement::Image(image) => images.push(NodeGroup::leaf(DomNode {
+                id: String::new(),
+                kind: NodeKind::Image,
+                bbox: image.bbox,
+                text: None,
+                cells: None,
+                style: None,
+                source_op_indices: editable_op(image.in_form, image.op_index),
+            })),
         }
     }
 
-    // Sort text runs top-to-bottom (descending PDF Y), then left-to-right.
-    sorted_runs.sort_by(|a, b| {
-        b.bbox
-            .y0
-            .total_cmp(&a.bbox.y0)
-            .then_with(|| a.bbox.x0.total_cmp(&b.bbox.x0))
-    });
-    let runs: Vec<TextRun> = sorted_runs.into_iter().cloned().collect();
+    sort_reading_order(&mut runs);
+    let rules = Rules::detect(&paths);
+    let view_box = view_box_of(pde);
 
-    let lines = group_runs_into_lines(runs);
-    // Coalesce adjacent inline runs into line segments before gutter detection
-    // so word-level runs inside a single-column paragraph never hallucinate a
-    // column gutter down the middle of the page.
-    let line_segments: Vec<Segment> = lines.iter().flat_map(segments_of).collect();
-    let gutter = detect_gutter(&line_segments, pde.media_box);
+    // Ruled-table grids own their runs; everything else stays in the flow.
+    let ruled = extract_ruled_tables(&rules, runs, &paths);
+    let mut groups = ruled.groups;
 
-    // Tables are detected on whole lines first; a clean column gutter may
-    // still split the remaining lines into independent column text.
-    let (table_nodes, remaining_lines) = extract_tables(lines, gutter);
-    nodes.extend(table_nodes);
+    // Line segments are built once and reused by the gutter sweep, the
+    // whitespace-table pass, and the per-line splitting below.
+    let lines = group_runs_into_lines(&ruled.leftover_runs, &rules);
+    let segments: Vec<&Segment> = lines.iter().flat_map(|line| line.segments.iter()).collect();
+    let gutter = detect_gutter(&segments, pde.media_box);
 
-    let flow_lines: Vec<Line> = remaining_lines
+    let (table_groups, flow_lines) = extract_whitespace_tables(lines, gutter);
+    groups.extend(table_groups);
+
+    let flow: Vec<Line> = flow_lines
         .into_iter()
-        .flat_map(|line| split_line_by_gutter(line, gutter))
+        .flat_map(|line| split_line_at_rules(line, &rules))
+        .flat_map(|line| split_line_by_gutter(line, gutter, &rules))
         .collect();
-    nodes.extend(group_lines_into_blocks(flow_lines));
-    nodes = resolve_overlapping_nodes(nodes, pde.media_box);
+    groups.extend(group_lines_into_blocks(flow, &rules));
+    groups.extend(images);
+    groups.extend(graphic_groups(&paths, &ruled.consumed_paths, view_box));
 
-    order_nodes(&mut nodes, gutter);
-
-    for (idx, node) in nodes.iter_mut().enumerate() {
-        let prefix = match node.kind {
-            NodeKind::Heading => "h",
-            NodeKind::Paragraph => "p",
-            NodeKind::ListItem => "li",
-            NodeKind::Table => "tbl",
-            NodeKind::TableCell => "cell",
-            NodeKind::Image => "img",
-            NodeKind::Graphic => "g",
-        };
-        node.id = format!("p{}/{prefix}{idx}", pde.page_number);
-    }
+    let mut groups = clamp_groups(groups, pde.media_box);
+    groups = merge_overlapping_text_blocks(groups);
+    trim_vertical_overlaps(&mut groups);
+    order_groups(&mut groups, gutter);
+    assign_ids(&mut groups, pde.page_number);
 
     PageDom {
         page_number: pde.page_number,
         media_box: pde.media_box,
-        view_box: pde.crop_box,
+        view_box,
         rotation: pde.rotation,
-        nodes,
+        nodes: groups.into_iter().flat_map(NodeGroup::into_nodes).collect(),
     }
 }
 
-/// Finds a vertical whitespace gutter across the middle of the page using
-/// coalesced line segments (never raw word-level runs).
-///
-/// A gutter is accepted only when at least two segments lie strictly on each
-/// side with vertical overlap (true side-by-side columns), at least 75% of
-/// segments lie entirely on one side, and the strip is at least 18pt (or 3%
-/// of the page width) wide.
-fn detect_gutter(segments: &[Segment], media_box: Rect) -> Option<(f32, f32)> {
-    if segments.len() < 4 {
-        return None;
-    }
-    let page_width = media_box.x1 - media_box.x0;
-    if page_width <= 0.0 {
-        return None;
-    }
-    let band_lo = media_box.x0 + page_width * 0.30;
-    let band_hi = media_box.x0 + page_width * 0.70;
-    let min_width = (page_width * 0.03).max(18.0);
-    let center = (media_box.x0 + media_box.x1) / 2.0;
-
-    let mut left_edges: Vec<f32> = vec![band_lo];
-    left_edges.extend(
-        segments
-            .iter()
-            .map(|seg| seg.bbox.x1)
-            .filter(|x| *x >= band_lo && *x <= band_hi),
-    );
-    left_edges.sort_by(|a, b| a.total_cmp(b));
-    left_edges.dedup();
-
-    let mut right_edges: Vec<f32> = vec![band_hi];
-    right_edges.extend(
-        segments
-            .iter()
-            .map(|seg| seg.bbox.x0)
-            .filter(|x| *x >= band_lo && *x <= band_hi),
-    );
-    right_edges.sort_by(|a, b| a.total_cmp(b));
-    right_edges.dedup();
-
-    let mut best: Option<(f32, f32, usize)> = None;
-    for &left in &left_edges {
-        for &right in &right_edges {
-            let width = right - left;
-            if width < min_width {
-                continue;
-            }
-            let mut left_count = 0usize;
-            let mut right_count = 0usize;
-            let mut crossings = 0usize;
-            let mut left_y_min = f32::INFINITY;
-            let mut left_y_max = f32::NEG_INFINITY;
-            let mut right_y_min = f32::INFINITY;
-            let mut right_y_max = f32::NEG_INFINITY;
-            for seg in segments {
-                if seg.bbox.x1 <= left {
-                    left_count += 1;
-                    left_y_min = left_y_min.min(seg.bbox.y0);
-                    left_y_max = left_y_max.max(seg.bbox.y1);
-                } else if seg.bbox.x0 >= right {
-                    right_count += 1;
-                    right_y_min = right_y_min.min(seg.bbox.y0);
-                    right_y_max = right_y_max.max(seg.bbox.y1);
-                } else {
-                    crossings += 1;
-                }
-            }
-            let vertical_overlap = left_y_max > right_y_min && right_y_max > left_y_min;
-            if left_count < 2
-                || right_count < 2
-                || !vertical_overlap
-                || crossings * 4 > segments.len()
-            {
-                continue;
-            }
-            let midpoint_distance = ((left + right) / 2.0 - center).abs();
-            let is_better = match best {
-                None => true,
-                Some((best_left, best_right, best_crossings)) => {
-                    let best_width = best_right - best_left;
-                    let best_distance = ((best_left + best_right) / 2.0 - center).abs();
-                    crossings < best_crossings
-                        || (crossings == best_crossings && width > best_width)
-                        || (crossings == best_crossings
-                            && width == best_width
-                            && midpoint_distance < best_distance)
-                        || (crossings == best_crossings
-                            && width == best_width
-                            && midpoint_distance == best_distance
-                            && left < best_left)
-                }
-            };
-            if is_better {
-                best = Some((left, right, crossings));
-            }
-        }
-    }
-    best.map(|(left, right, _)| (left, right))
-}
-
-fn zone_for_bbox(bbox: Rect, gutter: Option<(f32, f32)>) -> Zone {
-    match gutter {
-        None => Zone::Spanning,
-        Some((gutter_left, gutter_right)) => {
-            if bbox.x1 <= gutter_left {
-                Zone::Left
-            } else if bbox.x0 >= gutter_right {
-                Zone::Right
-            } else {
-                Zone::Spanning
-            }
-        }
+/// Visible page region: the CropBox clamped to the MediaBox, falling back to
+/// the MediaBox when the CropBox is degenerate.
+fn view_box_of(pde: &PdePageContent) -> Rect {
+    let view = clamp_to_media_box(pde.crop_box, pde.media_box);
+    if area(view) > 0.0 {
+        view
+    } else {
+        pde.media_box
     }
 }
 
-/// Groups sorted runs into baseline-aligned lines, ordered by descending Y
-/// and ascending X within each line.
-fn group_runs_into_lines(runs: Vec<TextRun>) -> Vec<Line> {
-    let mut lines: Vec<Line> = Vec::new();
-    let mut current_runs: Vec<TextRun> = Vec::new();
-    let mut current_y0 = 0.0f32;
-    let mut current_font_size = 0.0f32;
-
-    for run in runs {
-        if run.text.trim().is_empty() {
-            continue;
-        }
-        let tolerance = run.font_size.max(current_font_size) * 0.4;
-        let same_line = !current_runs.is_empty() && (run.bbox.y0 - current_y0).abs() <= tolerance;
-        if same_line {
-            current_runs.push(run);
-        } else {
-            if !current_runs.is_empty() {
-                lines.push(line_from_runs(
-                    std::mem::take(&mut current_runs),
-                    Zone::Spanning,
-                ));
-            }
-            current_y0 = run.bbox.y0;
-            current_font_size = run.font_size;
-            current_runs.push(run);
-        }
-    }
-    if !current_runs.is_empty() {
-        lines.push(line_from_runs(current_runs, Zone::Spanning));
-    }
-    lines
+/// Op indices an edit may target. Paint inside a Form XObject is addressed by
+/// the page-level `Do`, so it is read-only and contributes nothing.
+fn editable_op(in_form: bool, op_index: usize) -> Vec<usize> {
+    if in_form { Vec::new() } else { vec![op_index] }
 }
 
-fn line_from_runs(mut runs: Vec<TextRun>, zone: Zone) -> Line {
-    runs.sort_by(|a, b| a.bbox.x0.total_cmp(&b.bbox.x0));
-    let text = runs
+/// Aggregates every path that is neither a rule nor a border of a detected
+/// table into `Graphic` nodes, dropping full-page background fills.
+fn graphic_groups(paths: &[&PathElement], consumed: &[bool], view_box: Rect) -> Vec<NodeGroup> {
+    let candidates: Vec<&PathElement> = paths
         .iter()
-        .map(|run| run.text.trim())
-        .filter(|text| !text.is_empty())
-        .collect::<Vec<_>>()
-        .join(" ");
-    let bbox = runs
-        .iter()
-        .map(|run| run.bbox)
-        .reduce(Rect::union)
-        .unwrap_or(Rect::new(0.0, 0.0, 0.0, 0.0));
-    let source_op_indices = runs.iter().map(|run| run.op_index).collect();
-    // Pick the character-weighted dominant font style on the line so a
-    // leading superscript or footnote marker does not break paragraph merging.
-    let dominant = runs
-        .iter()
-        .max_by_key(|run| run.text.trim().chars().count());
-    let font_name = dominant
-        .map(|run| run.font_name.clone())
-        .unwrap_or_default();
-    let font_size = dominant.map(|run| run.font_size).unwrap_or(12.0);
-    Line {
-        runs,
-        text,
-        bbox,
-        font_name,
-        font_size,
-        source_op_indices,
-        zone,
-    }
-}
-
-/// Splits one line's runs into horizontally separated segments. A gap wider
-/// than 2.2x the font size (at least 20pt) starts a new segment so normal
-/// word spacing or justified prose never falsely splits into table columns.
-fn segments_of(line: &Line) -> Vec<Segment> {
-    let gap_threshold = (line.font_size * 2.2).max(20.0);
-    let mut segments: Vec<Segment> = Vec::new();
-    let mut current_runs: Vec<&TextRun> = Vec::new();
-    let mut previous_x1: Option<f32> = None;
-
-    for run in &line.runs {
-        let starts_new = previous_x1.is_some_and(|x1| run.bbox.x0 - x1 > gap_threshold);
-        if starts_new && !current_runs.is_empty() {
-            segments.push(segment_from_runs(std::mem::take(&mut current_runs)));
-        }
-        previous_x1 = Some(run.bbox.x1);
-        current_runs.push(run);
-    }
-    if !current_runs.is_empty() {
-        segments.push(segment_from_runs(current_runs));
-    }
-    segments
-}
-
-fn segment_from_runs(runs: Vec<&TextRun>) -> Segment {
-    let text = runs
-        .iter()
-        .map(|run| run.text.trim())
-        .filter(|text| !text.is_empty())
-        .collect::<Vec<_>>()
-        .join(" ");
-    let bbox = runs
-        .iter()
-        .map(|run| run.bbox)
-        .reduce(Rect::union)
-        .unwrap_or(Rect::new(0.0, 0.0, 0.0, 0.0));
-    Segment { text, bbox }
-}
-
-/// Assigns segments to columns by start X, in order. Returns one cell per
-/// column (empty when a column has no segment in this row), or `None` when a
-/// segment aligns with no remaining column.
-fn assign_segments(
-    segments: &[Segment],
-    column_starts: &[f32],
-    tolerance: f32,
-) -> Option<Vec<String>> {
-    let mut cells = vec![String::new(); column_starts.len()];
-    let mut next_column = 0usize;
-    for segment in segments {
-        let mut assigned = None;
-        for (idx, &start) in column_starts.iter().enumerate().skip(next_column) {
-            if (segment.bbox.x0 - start).abs() <= tolerance {
-                assigned = Some(idx);
-                break;
-            }
-        }
-        let idx = assigned?;
-        cells[idx] = segment.text.clone();
-        next_column = idx + 1;
-    }
-    Some(cells)
-}
-
-fn is_table_row(
-    candidate: &Line,
-    first_line: &Line,
-    previous_line: &Line,
-    column_starts: &[f32],
-    tolerance: f32,
-) -> bool {
-    if (candidate.font_size - first_line.font_size).abs() > 1.0 {
-        return false;
-    }
-    let gap = previous_line.bbox.y0 - candidate.bbox.y1;
-    if gap > candidate.font_size * 2.5 || gap < -candidate.font_size {
-        return false;
-    }
-    let segments = segments_of(candidate);
-    if segments.len() < 2 {
-        return false;
-    }
-    match assign_segments(&segments, column_starts, tolerance) {
-        Some(cells) => cells.iter().filter(|cell| !cell.is_empty()).count() >= 2,
-        None => false,
-    }
-}
-
-/// Two-segment rows split by a clean gutter whose segments are long text
-/// lines are column text, not a two-column table.
-fn is_column_text_rows(rows: &[Line], gutter: Option<(f32, f32)>) -> bool {
-    let Some((gutter_left, gutter_right)) = gutter else {
-        return false;
-    };
-    rows.iter().all(|row| {
-        let segments = segments_of(row);
-        segments.len() == 2
-            && segments[0].bbox.x1 <= gutter_left
-            && segments[1].bbox.x0 >= gutter_right
-            && segments.iter().all(|segment| {
-                let words = segment.text.split_whitespace().count();
-                let width = segment.bbox.x1 - segment.bbox.x0;
-                words >= 4 || width >= 120.0
-            })
-    })
-}
-
-fn table_node(rows: &[Line], column_starts: &[f32], tolerance: f32) -> DomNode {
-    let column_count = column_starts.len();
-    let cells: Vec<Vec<String>> = rows
-        .iter()
-        .map(|row| {
-            assign_segments(&segments_of(row), column_starts, tolerance)
-                .unwrap_or_else(|| vec![String::new(); column_count])
-        })
+        .zip(consumed)
+        .filter(|(_, consumed)| !**consumed)
+        .map(|(path, _)| *path)
+        .filter(|path| !path_is_rule(path) && !is_page_background(path, view_box))
         .collect();
-    let text = cells
+    graphic_nodes(&candidates, view_box)
+        .into_iter()
+        .map(NodeGroup::leaf)
+        .collect()
+}
+
+fn clamp_groups(mut groups: Vec<NodeGroup>, media_box: Rect) -> Vec<NodeGroup> {
+    for group in &mut groups {
+        group.node.bbox = clamp_to_media_box(group.node.bbox, media_box);
+        for child in &mut group.children {
+            child.bbox = clamp_to_media_box(child.bbox, media_box);
+        }
+    }
+    groups
+}
+
+fn clamp_to_media_box(bbox: Rect, media_box: Rect) -> Rect {
+    // Normalizing first keeps `clamp` panic-free for inverted media boxes.
+    let media_box = Rect::new(media_box.x0, media_box.y0, media_box.x1, media_box.y1);
+    Rect::new(
+        bbox.x0.clamp(media_box.x0, media_box.x1),
+        bbox.y0.clamp(media_box.y0, media_box.y1),
+        bbox.x1.clamp(media_box.x0, media_box.x1),
+        bbox.y1.clamp(media_box.y0, media_box.y1),
+    )
+}
+
+pub(crate) fn area(bbox: Rect) -> f32 {
+    (bbox.x1 - bbox.x0).max(0.0) * (bbox.y1 - bbox.y0).max(0.0)
+}
+
+pub(crate) fn intersection_area(a: Rect, b: Rect) -> f32 {
+    let width = (a.x1.min(b.x1) - a.x0.max(b.x0)).max(0.0);
+    let height = (a.y1.min(b.y1) - a.y0.max(b.y0)).max(0.0);
+    width * height
+}
+
+/// True when `a` comes before `b` in reading order: higher on the page first,
+/// then further left.
+fn reading_before(a: Rect, b: Rect) -> bool {
+    b.y1.total_cmp(&a.y1)
+        .then_with(|| a.x0.total_cmp(&b.x0))
+        .is_lt()
+}
+
+fn is_text_block(kind: NodeKind) -> bool {
+    matches!(kind, NodeKind::Heading | NodeKind::Paragraph)
+}
+
+/// Kinds whose boxes are flow content and may be trimmed against each other.
+fn is_trimmable(kind: NodeKind) -> bool {
+    matches!(
+        kind,
+        NodeKind::Heading | NodeKind::Paragraph | NodeKind::ListItem
+    )
+}
+
+fn envelope(bbox: Rect) -> AABB<[f32; 2]> {
+    AABB::from_corners([bbox.x0, bbox.y0], [bbox.x1, bbox.y1])
+}
+
+/// Merges same-kind text blocks that cover a large part of each other.
+///
+/// Overlaps are found through an `rstar` tree and closed transitively, so a
+/// chain of overlapping boxes collapses into one block; members are folded in
+/// DOM order, which keeps op indices and ids deterministic.
+fn merge_overlapping_text_blocks(groups: Vec<NodeGroup>) -> Vec<NodeGroup> {
+    let text_slots: Vec<usize> = groups
         .iter()
-        .map(|row| row.join(" | "))
+        .enumerate()
+        .filter(|(_, group)| is_text_block(group.node.kind) && group.children.is_empty())
+        .map(|(index, _)| index)
+        .collect();
+    if text_slots.len() < 2 {
+        return groups;
+    }
+
+    let tree = RTree::bulk_load(
+        text_slots
+            .iter()
+            .enumerate()
+            .map(|(slot, &index)| SpatialNode {
+                node_index: slot,
+                bbox: groups[index].node.bbox,
+            })
+            .collect(),
+    );
+    let mut union = UnionFind::new(text_slots.len());
+    for (slot, &index) in text_slots.iter().enumerate() {
+        let node = &groups[index].node;
+        for other in tree.locate_in_envelope_intersecting(&envelope(node.bbox)) {
+            if other.node_index <= slot {
+                continue;
+            }
+            let candidate = &groups[text_slots[other.node_index]].node;
+            let shared = intersection_area(candidate.bbox, node.bbox);
+            let smaller = area(candidate.bbox).min(area(node.bbox));
+            if candidate.kind == node.kind && shared > smaller * MERGE_OVERLAP_RATIO {
+                union.union(slot, other.node_index);
+            }
+        }
+    }
+
+    let mut slot_of_group: Vec<Option<usize>> = vec![None; groups.len()];
+    for (slot, &index) in text_slots.iter().enumerate() {
+        slot_of_group[index] = Some(slot);
+    }
+    let roots: Vec<usize> = (0..text_slots.len()).map(|slot| union.find(slot)).collect();
+
+    let mut merged: Vec<NodeGroup> = Vec::with_capacity(groups.len());
+    let mut target_of_root: Vec<usize> = vec![usize::MAX; text_slots.len()];
+    for (index, group) in groups.into_iter().enumerate() {
+        let Some(slot) = slot_of_group[index] else {
+            merged.push(group);
+            continue;
+        };
+        let root = roots[slot];
+        let target = target_of_root[root];
+        if target == usize::MAX {
+            target_of_root[root] = merged.len();
+            merged.push(group);
+        } else {
+            merge_text_block(&mut merged[target].node, group.node);
+        }
+    }
+    merged
+}
+
+/// Folds `other` into `target`, keeping the target's id and style.
+fn merge_text_block(target: &mut DomNode, other: DomNode) {
+    let target_text = target.text.take().unwrap_or_default();
+    let other_text = other.text.unwrap_or_default();
+    let (first, second) = if reading_before(other.bbox, target.bbox) {
+        (other_text, target_text)
+    } else {
+        (target_text, other_text)
+    };
+    let text = [first, second]
+        .into_iter()
+        .filter(|part| !part.is_empty())
         .collect::<Vec<_>>()
         .join("\n");
-    let bbox = rows
-        .iter()
-        .map(|row| row.bbox)
-        .reduce(Rect::union)
-        .unwrap_or(Rect::new(0.0, 0.0, 0.0, 0.0));
-    let source_op_indices: Vec<usize> = rows
-        .iter()
-        .flat_map(|row| row.source_op_indices.iter().copied())
-        .collect();
-    DomNode {
-        id: String::new(),
-        kind: NodeKind::Table,
-        bbox,
-        text: Some(text),
-        cells: Some(cells),
-        style: rows.first().map(|row| TextStyle {
-            font_name: row.font_name.clone(),
-            font_size: row.font_size,
-        }),
-        source_op_indices,
-    }
+    target.text = Some(text);
+    target.bbox = target.bbox.union(other.bbox);
+    target.source_op_indices.extend(other.source_op_indices);
 }
 
-/// Detects tables: at least two consecutive lines, each with at least two
-/// horizontally separated segments whose start X positions align into the
-/// columns defined by the first row. Returns table nodes and unconsumed lines.
-fn extract_tables(lines: Vec<Line>, gutter: Option<(f32, f32)>) -> (Vec<DomNode>, Vec<Line>) {
-    let mut consumed = vec![false; lines.len()];
-    let mut tables: Vec<DomNode> = Vec::new();
-    let mut i = 0usize;
+/// True when the two boxes share more than `TRIM_HORIZONTAL_OVERLAP_RATIO` of
+/// the narrower box's width.
+fn shares_horizontal_span(a: Rect, b: Rect) -> bool {
+    let overlap = (a.x1.min(b.x1) - a.x0.max(b.x0)).max(0.0);
+    let narrower = (a.x1 - a.x0).min(b.x1 - b.x0);
+    narrower > 0.0 && overlap > narrower * TRIM_HORIZONTAL_OVERLAP_RATIO
+}
 
-    while i < lines.len() {
-        let first_segments = segments_of(&lines[i]);
-        if first_segments.len() < 2 {
-            i += 1;
+/// Splits vertically overlapping flow neighbours at the midpoint of the
+/// overlap so the higher box ends above the lower box, leaving a
+/// `TRIM_INSET` gap. Candidate pairs come from an `rstar` tree built over the
+/// untrimmed boxes, which is a superset of the pairs that still overlap after
+/// trimming.
+fn trim_vertical_overlaps(groups: &mut [NodeGroup]) {
+    let tree = RTree::bulk_load(
+        groups
+            .iter()
+            .enumerate()
+            .filter(|(_, group)| is_trimmable(group.node.kind))
+            .map(|(index, group)| SpatialNode {
+                node_index: index,
+                bbox: group.node.bbox,
+            })
+            .collect(),
+    );
+
+    for i in 0..groups.len() {
+        if !is_trimmable(groups[i].node.kind) {
             continue;
         }
-        let column_starts: Vec<f32> = first_segments.iter().map(|s| s.bbox.x0).collect();
-        let tolerance = lines[i].font_size.max(8.0);
+        let bbox = groups[i].node.bbox;
+        let mut partners: Vec<usize> = tree
+            .locate_in_envelope_intersecting(&envelope(bbox))
+            .map(|item| item.node_index)
+            .filter(|&j| j > i)
+            .collect();
+        partners.sort_unstable();
 
-        let mut j = i + 1;
-        while j < lines.len()
-            && is_table_row(
-                &lines[j],
-                &lines[i],
-                &lines[j - 1],
-                &column_starts,
-                tolerance,
-            )
-        {
-            j += 1;
-        }
-
-        if j - i >= 2 && !is_column_text_rows(&lines[i..j], gutter) {
-            tables.push(table_node(&lines[i..j], &column_starts, tolerance));
-            for slot in &mut consumed[i..j] {
-                *slot = true;
+        for j in partners {
+            let (upper, lower) = if groups[i].node.bbox.y0 >= groups[j].node.bbox.y0 {
+                (i, j)
+            } else {
+                (j, i)
+            };
+            let (upper_bbox, lower_bbox) = (groups[upper].node.bbox, groups[lower].node.bbox);
+            if upper_bbox.y0 >= lower_bbox.y1 || !shares_horizontal_span(upper_bbox, lower_bbox) {
+                continue;
             }
-            i = j;
-        } else {
-            i += 1;
+            let mid = (upper_bbox.y0 + lower_bbox.y1) / 2.0;
+            let upper_y0 = mid + TRIM_INSET;
+            let lower_y1 = mid - TRIM_INSET;
+            let keeps_height = upper_bbox.y1 - upper_y0 >= MIN_TRIMMED_HEIGHT
+                && lower_y1 - lower_bbox.y0 >= MIN_TRIMMED_HEIGHT;
+            if keeps_height {
+                groups[upper].node.bbox.y0 = upper_y0;
+                groups[lower].node.bbox.y1 = lower_y1;
+            }
         }
     }
-
-    let remaining: Vec<Line> = lines
-        .into_iter()
-        .zip(consumed)
-        .filter(|(_, used)| !used)
-        .map(|(line, _)| line)
-        .collect();
-    (tables, remaining)
 }
 
-/// Splits a line at the column gutter so runs from different columns never
-/// merge into one text line. Runs crossing the gutter form their own part.
-fn split_line_by_gutter(line: Line, gutter: Option<(f32, f32)>) -> Vec<Line> {
-    let Some(gutter) = gutter else {
-        return vec![Line {
-            zone: Zone::Spanning,
-            ..line
-        }];
-    };
-    let mut parts: Vec<Line> = Vec::new();
-    let mut current_runs: Vec<TextRun> = Vec::new();
-    let mut current_zone = Zone::Spanning;
-
-    for run in line.runs {
-        let zone = zone_for_bbox(run.bbox, Some(gutter));
-        if !current_runs.is_empty() && zone != current_zone {
-            parts.push(line_from_runs(
-                std::mem::take(&mut current_runs),
-                current_zone,
-            ));
+/// Vertical extent of every node that sits fully left or right of the gutter.
+fn column_bounds(
+    boxes: impl Iterator<Item = Rect>,
+    gutter: (f32, f32),
+) -> (Option<f32>, Option<f32>) {
+    let mut top: Option<f32> = None;
+    let mut bottom: Option<f32> = None;
+    for bbox in boxes {
+        if zone_for_bbox(bbox, Some(gutter)) != Zone::Spanning {
+            top = Some(top.map_or(bbox.y1, |t| t.max(bbox.y1)));
+            bottom = Some(bottom.map_or(bbox.y0, |b| b.min(bbox.y0)));
         }
-        current_zone = zone;
-        current_runs.push(run);
     }
-    if !current_runs.is_empty() {
-        parts.push(line_from_runs(current_runs, current_zone));
+    (top, bottom)
+}
+
+/// Reading-order phase for a node when a column gutter exists: full-width
+/// headers first, then the left column, then any remaining full-width nodes,
+/// then the right column, then full-width footers.
+fn column_phase(
+    bbox: Rect,
+    gutter: (f32, f32),
+    column_top_y1: Option<f32>,
+    column_bottom_y0: Option<f32>,
+) -> u8 {
+    match zone_for_bbox(bbox, Some(gutter)) {
+        Zone::Left => 1,
+        Zone::Right => 3,
+        Zone::Spanning => match (column_top_y1, column_bottom_y0) {
+            (Some(top), Some(bottom)) => {
+                if bbox.y0 >= top {
+                    0
+                } else if bbox.y1 <= bottom {
+                    4
+                } else {
+                    2
+                }
+            }
+            _ => 0,
+        },
     }
-    parts
+}
+
+/// Orders whole node groups; children keep following their parent.
+fn order_groups(groups: &mut [NodeGroup], gutter: Option<(f32, f32)>) {
+    let (column_top_y1, column_bottom_y0) = match gutter {
+        Some(gutter) => column_bounds(groups.iter().map(|group| group.node.bbox), gutter),
+        None => (None, None),
+    };
+
+    groups.sort_by(|a, b| {
+        let phase_a = gutter.map_or(0, |g| {
+            column_phase(a.node.bbox, g, column_top_y1, column_bottom_y0)
+        });
+        let phase_b = gutter.map_or(0, |g| {
+            column_phase(b.node.bbox, g, column_top_y1, column_bottom_y0)
+        });
+        phase_a
+            .cmp(&phase_b)
+            .then_with(|| b.node.bbox.y1.total_cmp(&a.node.bbox.y1))
+            .then_with(|| a.node.bbox.x0.total_cmp(&b.node.bbox.x0))
+    });
+}
+
+fn kind_prefix(kind: NodeKind) -> &'static str {
+    match kind {
+        NodeKind::Heading => "h",
+        NodeKind::Paragraph => "p",
+        NodeKind::ListItem => "li",
+        NodeKind::Table => "tbl",
+        NodeKind::TableCell => "cell",
+        NodeKind::Image => "img",
+        NodeKind::Graphic => "g",
+    }
+}
+
+/// Addresses nodes in final reading order: `p{page}/{prefix}{index}`, with
+/// table cells as `{table_id}/r{row}c{col}`.
+fn assign_ids(groups: &mut [NodeGroup], page_number: u32) {
+    for (index, group) in groups.iter_mut().enumerate() {
+        let id = format!("p{page_number}/{}{index}", kind_prefix(group.node.kind));
+        for child in &mut group.children {
+            child.id = format!("{id}/{}", child.id);
+        }
+        group.node.id = id;
+    }
 }
 
 /// Returns the list item text without its marker, or `None` when the line
@@ -688,68 +648,24 @@ fn append_wrapped_line(text: &mut String, next_line: &str) {
     }
 }
 
-/// Reading-order phase for a node when a column gutter exists: full-width
-/// headers first, then the left column, then any remaining full-width nodes,
-/// then the right column, then full-width footers.
-fn column_phase(
-    node: &DomNode,
-    gutter: (f32, f32),
-    column_top_y1: Option<f32>,
-    column_bottom_y0: Option<f32>,
-) -> u8 {
-    match zone_for_bbox(node.bbox, Some(gutter)) {
-        Zone::Left => 1,
-        Zone::Right => 3,
-        Zone::Spanning => match (column_top_y1, column_bottom_y0) {
-            (Some(top), Some(bottom)) => {
-                if node.bbox.y0 >= top {
-                    0
-                } else if node.bbox.y1 <= bottom {
-                    4
-                } else {
-                    2
-                }
-            }
-            _ => 0,
-        },
-    }
-}
-
-fn order_nodes(nodes: &mut [DomNode], gutter: Option<(f32, f32)>) {
-    let (column_top_y1, column_bottom_y0) = match gutter {
-        Some(gutter) => {
-            let mut top: Option<f32> = None;
-            let mut bottom: Option<f32> = None;
-            for node in nodes.iter() {
-                if zone_for_bbox(node.bbox, Some(gutter)) != Zone::Spanning {
-                    top = Some(top.map_or(node.bbox.y1, |t| t.max(node.bbox.y1)));
-                    bottom = Some(bottom.map_or(node.bbox.y0, |b| b.min(node.bbox.y0)));
-                }
-            }
-            (top, bottom)
-        }
-        None => (None, None),
-    };
-
-    nodes.sort_by(|a, b| {
-        let phase_a = gutter.map_or(0, |g| column_phase(a, g, column_top_y1, column_bottom_y0));
-        let phase_b = gutter.map_or(0, |g| column_phase(b, g, column_top_y1, column_bottom_y0));
-        phase_a
-            .cmp(&phase_b)
-            .then_with(|| b.bbox.y1.total_cmp(&a.bbox.y1))
-            .then_with(|| a.bbox.x0.total_cmp(&b.bbox.x0))
-    });
+/// An open block that following lines may still extend.
+struct OpenBlock {
+    node: DomNode,
+    /// Bbox and font size of the block's last line: rules separate lines, so
+    /// only the last line may be checked against them.
+    last_line: Rect,
+    last_font_size: f32,
 }
 
 /// Merges flow lines into heading, list-item, and paragraph blocks. Lines
-/// only merge with an open block in the same column zone; a list-marker line
-/// always starts a new `ListItem` block.
-fn group_lines_into_blocks(lines: Vec<Line>) -> Vec<DomNode> {
-    let mut finished: Vec<DomNode> = Vec::new();
-    let mut open: Vec<Option<DomNode>> = vec![None, None, None];
+/// only merge with an open block in the same column zone, never across an
+/// axis-aligned rule, and a list-marker line always starts a `ListItem`.
+fn group_lines_into_blocks(lines: Vec<Line>, rules: &Rules) -> Vec<NodeGroup> {
+    let mut finished: Vec<NodeGroup> = Vec::new();
+    let mut open: [Option<OpenBlock>; 3] = [None, None, None];
 
     for line in lines {
-        let (kind, text) = if line.font_size >= 16.0 {
+        let (kind, text) = if line.font_size >= HEADING_MIN_FONT_SIZE {
             (NodeKind::Heading, line.text.clone())
         } else if let Some(stripped) = strip_list_marker(&line.text) {
             (NodeKind::ListItem, stripped)
@@ -760,180 +676,70 @@ fn group_lines_into_blocks(lines: Vec<Line>) -> Vec<DomNode> {
         let zone_idx = line.zone.index();
         let can_merge = kind != NodeKind::ListItem
             && open[zone_idx].as_ref().is_some_and(|block| {
-                let gap = block.bbox.y0 - line.bbox.y1;
-                let same_kind_or_list_cont = block.kind == kind
-                    || (block.kind == NodeKind::ListItem
+                let gap = block.last_line.y0 - line.bbox.y1;
+                let same_kind_or_list_cont = block.node.kind == kind
+                    || (block.node.kind == NodeKind::ListItem
                         && kind == NodeKind::Paragraph
-                        && line.bbox.x0 >= block.bbox.x0 - 4.0);
-                let x_overlaps = line.bbox.x0 < block.bbox.x1 + line.font_size * 2.0
-                    && block.bbox.x0 < line.bbox.x1 + line.font_size * 2.0;
+                        && line.bbox.x0 >= block.node.bbox.x0 - LIST_CONTINUATION_INDENT);
+                let x_overlaps = line.bbox.x0 < block.node.bbox.x1 + line.font_size * 2.0
+                    && block.node.bbox.x0 < line.bbox.x1 + line.font_size * 2.0;
                 same_kind_or_list_cont
                     && x_overlaps
                     && block
+                        .node
                         .style
                         .as_ref()
-                        .is_some_and(|s| (s.font_size - line.font_size).abs() <= 1.5)
+                        .is_some_and(|style| (style.font_size - line.font_size).abs() <= 1.5)
                     && gap <= line.font_size * 1.8
                     && gap >= -line.font_size
+                    && !rules.separates_lines(
+                        block.last_line,
+                        block.last_font_size,
+                        line.bbox,
+                        line.font_size,
+                    )
             });
 
         if can_merge {
             if let Some(block) = open[zone_idx].as_mut() {
-                if let Some(block_text) = block.text.as_mut() {
+                if let Some(block_text) = block.node.text.as_mut() {
                     append_wrapped_line(block_text, &text);
                 }
-                block.bbox = block.bbox.union(line.bbox);
+                block.node.bbox = block.node.bbox.union(line.bbox);
                 block
+                    .node
                     .source_op_indices
                     .extend(line.source_op_indices.iter().copied());
+                block.last_line = line.bbox;
+                block.last_font_size = line.font_size;
             }
         } else {
             if let Some(previous) = open[zone_idx].take() {
-                finished.push(previous);
+                finished.push(NodeGroup::leaf(previous.node));
             }
-            open[zone_idx] = Some(DomNode {
-                id: String::new(),
-                kind,
-                bbox: line.bbox,
-                text: Some(text),
-                cells: None,
-                style: Some(TextStyle {
-                    font_name: line.font_name.clone(),
-                    font_size: line.font_size,
-                }),
-                source_op_indices: line.source_op_indices.clone(),
+            open[zone_idx] = Some(OpenBlock {
+                node: DomNode {
+                    id: String::new(),
+                    kind,
+                    bbox: line.bbox,
+                    text: Some(text),
+                    cells: None,
+                    style: Some(TextStyle {
+                        font_name: line.font_name.to_string(),
+                        font_size: line.font_size,
+                    }),
+                    source_op_indices: line.source_op_indices.clone(),
+                },
+                last_line: line.bbox,
+                last_font_size: line.font_size,
             });
         }
     }
 
     for block in open.into_iter().flatten() {
-        finished.push(block);
+        finished.push(NodeGroup::leaf(block.node));
     }
     finished
-}
-
-/// Clamps every node into the page, merges heavily overlapping text blocks of
-/// the same kind, then trims vertically overlapping neighbours so adjacent
-/// boxes never bleed into each other.
-fn resolve_overlapping_nodes(nodes: Vec<DomNode>, media_box: Rect) -> Vec<DomNode> {
-    let clamped: Vec<DomNode> = nodes
-        .into_iter()
-        .map(|mut node| {
-            node.bbox = clamp_to_media_box(node.bbox, media_box);
-            node
-        })
-        .collect();
-    let mut resolved = merge_overlapping_text_blocks(clamped);
-    trim_vertical_overlaps(&mut resolved);
-    resolved
-}
-
-fn clamp_to_media_box(bbox: Rect, media_box: Rect) -> Rect {
-    // Normalizing first keeps `clamp` panic-free for inverted media boxes.
-    let media_box = Rect::new(media_box.x0, media_box.y0, media_box.x1, media_box.y1);
-    Rect::new(
-        bbox.x0.clamp(media_box.x0, media_box.x1),
-        bbox.y0.clamp(media_box.y0, media_box.y1),
-        bbox.x1.clamp(media_box.x0, media_box.x1),
-        bbox.y1.clamp(media_box.y0, media_box.y1),
-    )
-}
-
-fn is_text_block(kind: NodeKind) -> bool {
-    matches!(kind, NodeKind::Heading | NodeKind::Paragraph)
-}
-
-fn area(bbox: Rect) -> f32 {
-    (bbox.x1 - bbox.x0).max(0.0) * (bbox.y1 - bbox.y0).max(0.0)
-}
-
-fn intersection_area(a: Rect, b: Rect) -> f32 {
-    let width = (a.x1.min(b.x1) - a.x0.max(b.x0)).max(0.0);
-    let height = (a.y1.min(b.y1) - a.y0.max(b.y0)).max(0.0);
-    width * height
-}
-
-/// True when `a` comes before `b` in reading order: higher on the page first,
-/// then further left.
-fn reading_before(a: Rect, b: Rect) -> bool {
-    b.y1
-        .total_cmp(&a.y1)
-        .then_with(|| a.x0.total_cmp(&b.x0))
-        .is_lt()
-}
-
-fn merge_overlapping_text_blocks(nodes: Vec<DomNode>) -> Vec<DomNode> {
-    let mut merged: Vec<DomNode> = Vec::with_capacity(nodes.len());
-    for node in nodes {
-        let target = if is_text_block(node.kind) {
-            merged.iter_mut().find(|candidate| {
-                candidate.kind == node.kind
-                    && intersection_area(candidate.bbox, node.bbox)
-                        > area(candidate.bbox).min(area(node.bbox)) * MERGE_OVERLAP_RATIO
-            })
-        } else {
-            None
-        };
-        match target {
-            Some(target) => merge_text_block(target, node),
-            None => merged.push(node),
-        }
-    }
-    merged
-}
-
-/// Folds `other` into `target`, keeping the target's id and style.
-fn merge_text_block(target: &mut DomNode, other: DomNode) {
-    let target_text = target.text.take().unwrap_or_default();
-    let other_text = other.text.unwrap_or_default();
-    let (first, second) = if reading_before(other.bbox, target.bbox) {
-        (other_text, target_text)
-    } else {
-        (target_text, other_text)
-    };
-    let text = [first, second]
-        .into_iter()
-        .filter(|part| !part.is_empty())
-        .collect::<Vec<_>>()
-        .join("\n");
-    target.text = Some(text);
-    target.bbox = target.bbox.union(other.bbox);
-    target.source_op_indices.extend(other.source_op_indices);
-}
-
-/// True when the two boxes share more than `TRIM_HORIZONTAL_OVERLAP_RATIO` of
-/// the narrower box's width.
-fn shares_horizontal_span(a: Rect, b: Rect) -> bool {
-    let overlap = (a.x1.min(b.x1) - a.x0.max(b.x0)).max(0.0);
-    let narrower = (a.x1 - a.x0).min(b.x1 - b.x0);
-    narrower > 0.0 && overlap > narrower * TRIM_HORIZONTAL_OVERLAP_RATIO
-}
-
-/// Splits vertically overlapping neighbours at the midpoint of the overlap so
-/// the higher box ends above the lower box, leaving a `TRIM_INSET` gap.
-fn trim_vertical_overlaps(nodes: &mut [DomNode]) {
-    for i in 0..nodes.len() {
-        for j in (i + 1)..nodes.len() {
-            let (upper, lower) = if nodes[i].bbox.y0 >= nodes[j].bbox.y0 {
-                (i, j)
-            } else {
-                (j, i)
-            };
-            let (upper_bbox, lower_bbox) = (nodes[upper].bbox, nodes[lower].bbox);
-            if upper_bbox.y0 >= lower_bbox.y1 || !shares_horizontal_span(upper_bbox, lower_bbox) {
-                continue;
-            }
-            let mid = (upper_bbox.y0 + lower_bbox.y1) / 2.0;
-            let upper_y0 = mid + TRIM_INSET;
-            let lower_y1 = mid - TRIM_INSET;
-            let keeps_height = upper_bbox.y1 - upper_y0 >= MIN_TRIMMED_HEIGHT
-                && lower_y1 - lower_bbox.y0 >= MIN_TRIMMED_HEIGHT;
-            if keeps_height {
-                nodes[upper].bbox.y0 = upper_y0;
-                nodes[lower].bbox.y1 = lower_y1;
-            }
-        }
-    }
 }
 
 fn markdown_row(cells: &[String], column_count: usize) -> String {
@@ -950,6 +756,9 @@ fn markdown_row(cells: &[String], column_count: usize) -> String {
 
 impl PageDom {
     /// Renders a compact, LLM-friendly Markdown representation annotated with node IDs.
+    ///
+    /// Table cells stay addressable as `{table_id}/r{row}c{col}` but are
+    /// rendered once, as part of their table.
     pub fn to_annotated_markdown(&self) -> String {
         let mut out = format!("# Page {}\n\n", self.page_number);
         for node in &self.nodes {
@@ -991,10 +800,7 @@ impl PageDom {
                     }
                     out.push('\n');
                 }
-                NodeKind::TableCell => {
-                    let text = node.text.as_deref().unwrap_or("").replace('\n', " ");
-                    out.push_str(&format!("<!-- {} -->\n{}\n\n", node.id, text));
-                }
+                NodeKind::TableCell => {}
                 NodeKind::Graphic => {
                     out.push_str(&format!(
                         "<!-- {} -->\n[Graphic bbox=({:.1}, {:.1}, {:.1}, {:.1})]\n\n",
@@ -1016,6 +822,7 @@ impl PageDom {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use aclonebat_pde::ImagePlacement;
 
     fn text_run(text: &str, font_size: f32, bbox: Rect, op_index: usize) -> PdeElement {
         PdeElement::TextRun(TextRun {
@@ -1036,6 +843,35 @@ mod tests {
             rotation: 0,
             elements,
         }
+    }
+
+    fn stroke_path(segments: Vec<[f32; 4]>, op_index: usize) -> PdeElement {
+        let bbox = segments
+            .iter()
+            .map(|[x0, y0, x1, y1]| Rect::new(*x0, *y0, *x1, *y1))
+            .reduce(Rect::union)
+            .unwrap_or(Rect::new(0.0, 0.0, 0.0, 0.0));
+        PdeElement::Path(PathElement {
+            bbox,
+            first_op_index: op_index,
+            op_index,
+            stroked: true,
+            filled: false,
+            segments,
+            in_form: false,
+        })
+    }
+
+    fn fill_rect(bbox: Rect, op_index: usize) -> PdeElement {
+        PdeElement::Path(PathElement {
+            bbox,
+            first_op_index: op_index,
+            op_index,
+            stroked: false,
+            filled: true,
+            segments: Vec::new(),
+            in_form: false,
+        })
     }
 
     #[test]
@@ -1153,10 +989,12 @@ mod tests {
         }
 
         let dom = dissect_page(&page(elements));
-        assert_eq!(dom.nodes.len(), 1, "{dom:?}");
+        // The table node is followed by one addressable node per non-empty cell.
+        assert_eq!(dom.nodes.len(), 10, "{dom:?}");
         let table = &dom.nodes[0];
         assert_eq!(table.kind, NodeKind::Table);
         assert_eq!(table.id, "p1/tbl0");
+        assert_eq!(table.text, None);
         assert_eq!(
             table.cells,
             Some(vec![
@@ -1165,16 +1003,364 @@ mod tests {
                 vec!["Bob".to_string(), "25".to_string(), "Rome".to_string()],
             ])
         );
+        let cell_ids: Vec<&str> = dom.nodes[1..].iter().map(|node| node.id.as_str()).collect();
         assert_eq!(
-            table.text.as_deref(),
-            Some("Name | Age | City\nAlice | 30 | Paris\nBob | 25 | Rome")
+            cell_ids,
+            vec![
+                "p1/tbl0/r0c0",
+                "p1/tbl0/r0c1",
+                "p1/tbl0/r0c2",
+                "p1/tbl0/r1c0",
+                "p1/tbl0/r1c1",
+                "p1/tbl0/r1c2",
+                "p1/tbl0/r2c0",
+                "p1/tbl0/r2c1",
+                "p1/tbl0/r2c2",
+            ]
         );
+        for node in &dom.nodes[1..] {
+            assert_eq!(node.kind, NodeKind::TableCell);
+        }
+        // Cells + the table share the runs' op indices; nothing is duplicated.
+        let mut table_ops = table.source_op_indices.clone();
+        table_ops.sort_unstable();
+        assert_eq!(table_ops, (0..9).collect::<Vec<usize>>());
 
         let markdown = dom.to_annotated_markdown();
         assert!(markdown.contains("| Name | Age | City |"), "{markdown}");
         assert!(markdown.contains("| --- | --- | --- |"), "{markdown}");
         assert!(markdown.contains("| Alice | 30 | Paris |"), "{markdown}");
         assert!(markdown.contains("| Bob | 25 | Rome |"), "{markdown}");
+        // Cells render once, as part of the table.
+        assert_eq!(markdown.matches("Alice").count(), 1, "{markdown}");
+    }
+
+    #[test]
+    fn whitespace_table_absorbs_wrapped_cells() {
+        let elements = vec![
+            text_run("Name", 12.0, Rect::new(72.0, 700.0, 110.0, 712.0), 0),
+            text_run(
+                "Description",
+                12.0,
+                Rect::new(200.0, 700.0, 300.0, 712.0),
+                1,
+            ),
+            text_run("Alice", 12.0, Rect::new(72.0, 680.0, 110.0, 692.0), 2),
+            text_run(
+                "Likes long walks",
+                12.0,
+                Rect::new(200.0, 680.0, 300.0, 692.0),
+                3,
+            ),
+            text_run("and coffee", 12.0, Rect::new(200.0, 666.0, 280.0, 678.0), 4),
+        ];
+
+        let dom = dissect_page(&page(elements));
+        let table = dom
+            .nodes
+            .iter()
+            .find(|node| node.kind == NodeKind::Table)
+            .unwrap_or_else(|| panic!("no table in {dom:?}"));
+        assert_eq!(
+            table.cells,
+            Some(vec![
+                vec!["Name".to_string(), "Description".to_string()],
+                vec![
+                    "Alice".to_string(),
+                    "Likes long walks\nand coffee".to_string()
+                ],
+            ])
+        );
+        // The wrapped line joins its cell instead of becoming a new row.
+        assert!(
+            dom.nodes
+                .iter()
+                .all(|node| node.kind != NodeKind::Paragraph),
+            "{dom:?}"
+        );
+    }
+
+    #[test]
+    fn paragraph_after_whitespace_table_is_not_absorbed() {
+        let elements = vec![
+            text_run("Name", 12.0, Rect::new(72.0, 700.0, 110.0, 712.0), 0),
+            text_run("Role", 12.0, Rect::new(250.0, 700.0, 300.0, 712.0), 1),
+            text_run("Alice", 12.0, Rect::new(72.0, 682.0, 110.0, 694.0), 2),
+            text_run("Engineer", 12.0, Rect::new(250.0, 682.0, 320.0, 694.0), 3),
+            text_run(
+                "This paragraph follows the table closely",
+                12.0,
+                Rect::new(72.0, 660.0, 240.0, 672.0),
+                4,
+            ),
+        ];
+
+        let dom = dissect_page(&page(elements));
+        let table = dom
+            .nodes
+            .iter()
+            .find(|node| node.kind == NodeKind::Table)
+            .unwrap_or_else(|| panic!("no table in {dom:?}"));
+        assert_eq!(
+            table.cells,
+            Some(vec![
+                vec!["Name".to_string(), "Role".to_string()],
+                vec!["Alice".to_string(), "Engineer".to_string()],
+            ])
+        );
+        let paragraph = dom
+            .nodes
+            .iter()
+            .find(|node| node.kind == NodeKind::Paragraph)
+            .unwrap_or_else(|| panic!("no paragraph in {dom:?}"));
+        assert_eq!(
+            paragraph.text.as_deref(),
+            Some("This paragraph follows the table closely")
+        );
+    }
+
+    #[test]
+    fn ruled_grid_becomes_table_with_cell_children() {
+        let grid = Rect::new(72.0, 660.0, 300.0, 700.0);
+        let mut segments = Vec::new();
+        for y in [660.0, 680.0, 700.0] {
+            segments.push([grid.x0, y, grid.x1, y]);
+        }
+        for x in [72.0, 186.0, 300.0] {
+            segments.push([x, grid.y0, x, grid.y1]);
+        }
+        let elements = vec![
+            stroke_path(segments, 4),
+            text_run("A", 12.0, Rect::new(80.0, 684.0, 170.0, 696.0), 0),
+            text_run("B", 12.0, Rect::new(192.0, 684.0, 290.0, 696.0), 1),
+            text_run("C", 12.0, Rect::new(80.0, 664.0, 170.0, 676.0), 2),
+            text_run("D", 12.0, Rect::new(192.0, 664.0, 290.0, 676.0), 3),
+        ];
+
+        let dom = dissect_page(&page(elements));
+        assert_eq!(dom.nodes.len(), 5, "{dom:?}");
+        let table = &dom.nodes[0];
+        assert_eq!(table.kind, NodeKind::Table);
+        assert_eq!(table.id, "p1/tbl0");
+        assert_eq!(table.text, None);
+        assert_eq!(
+            table.cells,
+            Some(vec![
+                vec!["A".to_string(), "B".to_string()],
+                vec!["C".to_string(), "D".to_string()],
+            ])
+        );
+        // Cell text ops plus the border path op.
+        let mut ops = table.source_op_indices.clone();
+        ops.sort_unstable();
+        assert_eq!(ops, vec![0, 1, 2, 3, 4]);
+
+        let cells: Vec<&DomNode> = dom.nodes[1..].iter().collect();
+        assert_eq!(cells.len(), 4);
+        let expected = ["r0c0", "r0c1", "r1c0", "r1c1"];
+        for (node, id) in cells.iter().zip(expected) {
+            assert_eq!(node.kind, NodeKind::TableCell);
+            assert_eq!(node.id, format!("p1/tbl0/{id}"));
+            // A ruled cell keeps its grid rectangle, text or not.
+            assert!(
+                node.bbox.x0 >= grid.x0 && node.bbox.x1 <= grid.x1,
+                "{node:?}"
+            );
+        }
+        // Borders are the table's, not a separate graphic.
+        assert!(
+            dom.nodes.iter().all(|node| node.kind != NodeKind::Graphic),
+            "{dom:?}"
+        );
+    }
+
+    #[test]
+    fn vertical_rule_splits_side_by_side_text() {
+        // Two runs on one baseline with a tall vertical rule between them
+        // belong to different blocks even without a ruled grid.
+        let elements = vec![
+            stroke_path(vec![[300.0, 640.0, 300.0, 720.0]], 3),
+            text_run(
+                "Left column text here",
+                12.0,
+                Rect::new(72.0, 700.0, 280.0, 712.0),
+                0,
+            ),
+            text_run(
+                "Right column text here",
+                12.0,
+                Rect::new(320.0, 700.0, 540.0, 712.0),
+                1,
+            ),
+        ];
+
+        let dom = dissect_page(&page(elements));
+        let paragraphs: Vec<&DomNode> = dom
+            .nodes
+            .iter()
+            .filter(|node| node.kind == NodeKind::Paragraph)
+            .collect();
+        assert_eq!(paragraphs.len(), 2, "{dom:?}");
+        assert_eq!(paragraphs[0].text.as_deref(), Some("Left column text here"));
+        assert_eq!(
+            paragraphs[1].text.as_deref(),
+            Some("Right column text here")
+        );
+    }
+
+    #[test]
+    fn horizontal_rule_stops_paragraph_merging() {
+        let elements = vec![
+            text_run(
+                "Above the rule",
+                12.0,
+                Rect::new(72.0, 700.0, 300.0, 712.0),
+                0,
+            ),
+            stroke_path(vec![[72.0, 696.0, 300.0, 696.0]], 2),
+            text_run(
+                "Below the rule",
+                12.0,
+                Rect::new(72.0, 680.0, 300.0, 692.0),
+                1,
+            ),
+        ];
+
+        let dom = dissect_page(&page(elements));
+        let paragraphs: Vec<&DomNode> = dom
+            .nodes
+            .iter()
+            .filter(|node| node.kind == NodeKind::Paragraph)
+            .collect();
+        assert_eq!(paragraphs.len(), 2, "{dom:?}");
+        assert_eq!(paragraphs[0].text.as_deref(), Some("Above the rule"));
+        assert_eq!(paragraphs[1].text.as_deref(), Some("Below the rule"));
+    }
+
+    #[test]
+    fn form_derived_nodes_are_read_only() {
+        let elements = vec![
+            PdeElement::TextRun(TextRun {
+                text: "Inside a form".into(),
+                font_name: "F2".into(),
+                font_size: 12.0,
+                bbox: Rect::new(72.0, 700.0, 200.0, 712.0),
+                op_index: 5,
+                in_form: true,
+            }),
+            PdeElement::Image(ImagePlacement {
+                xobject_name: "Im1".into(),
+                bbox: Rect::new(300.0, 300.0, 400.0, 400.0),
+                op_index: 6,
+                in_form: true,
+            }),
+            text_run("Page text", 12.0, Rect::new(72.0, 400.0, 200.0, 412.0), 7),
+        ];
+
+        let dom = dissect_page(&page(elements));
+        let form_text = dom
+            .nodes
+            .iter()
+            .find(|node| node.text.as_deref() == Some("Inside a form"))
+            .expect("form text node");
+        assert!(form_text.source_op_indices.is_empty(), "{form_text:?}");
+        let image = dom
+            .nodes
+            .iter()
+            .find(|node| node.kind == NodeKind::Image)
+            .expect("image node");
+        assert!(image.source_op_indices.is_empty(), "{image:?}");
+        let page_text = dom
+            .nodes
+            .iter()
+            .find(|node| node.text.as_deref() == Some("Page text"))
+            .expect("page text node");
+        assert_eq!(page_text.source_op_indices, vec![7]);
+    }
+
+    #[test]
+    fn paths_never_enlarge_text_boxes() {
+        let text_bbox = Rect::new(72.0, 700.0, 200.0, 712.0);
+        let elements = vec![
+            text_run("Only text", 12.0, text_bbox, 0),
+            fill_rect(Rect::new(100.0, 600.0, 500.0, 720.0), 1),
+        ];
+
+        let dom = dissect_page(&page(elements));
+        let text = dom
+            .nodes
+            .iter()
+            .find(|node| node.kind == NodeKind::Paragraph)
+            .expect("paragraph node");
+        assert_eq!(text.bbox, text_bbox);
+        let graphic = dom
+            .nodes
+            .iter()
+            .find(|node| node.kind == NodeKind::Graphic)
+            .expect("graphic node");
+        assert_eq!(graphic.source_op_indices, vec![1]);
+    }
+
+    #[test]
+    fn page_background_fill_is_dropped_and_graphics_are_capped() {
+        let page_box = Rect::new(0.0, 0.0, 612.0, 792.0);
+        let mut elements = vec![fill_rect(page_box, 0)];
+        // 80 isolated small shapes, far more than the cap.
+        for idx in 0..80 {
+            let x = 40.0 + (idx % 10) as f32 * 55.0;
+            let y = 60.0 + (idx / 10) as f32 * 80.0;
+            elements.push(fill_rect(Rect::new(x, y, x + 30.0, y + 30.0), idx + 1));
+        }
+
+        let dom = dissect_page(&page(elements));
+        let graphics: Vec<&DomNode> = dom
+            .nodes
+            .iter()
+            .filter(|node| node.kind == NodeKind::Graphic)
+            .collect();
+        assert!(
+            !graphics.is_empty() && graphics.len() <= 64,
+            "{} graphics",
+            graphics.len()
+        );
+        // The background fill never becomes a node.
+        assert!(
+            graphics
+                .iter()
+                .all(|node| node.source_op_indices != vec![0]),
+            "{graphics:?}"
+        );
+    }
+
+    #[test]
+    fn page_view_box_and_rotation_come_from_the_crop_box() {
+        let mut pde = page(vec![text_run(
+            "Body",
+            12.0,
+            Rect::new(80.0, 700.0, 200.0, 712.0),
+            0,
+        )]);
+        pde.crop_box = Rect::new(20.0, 30.0, 600.0, 780.0);
+        pde.rotation = 90;
+
+        let dom = dissect_page(&pde);
+        assert_eq!(dom.view_box, Rect::new(20.0, 30.0, 600.0, 780.0));
+        assert_eq!(dom.rotation, 90);
+        assert_eq!(dom.media_box, pde.media_box);
+    }
+
+    #[test]
+    fn degenerate_crop_box_falls_back_to_the_media_box() {
+        let mut pde = page(vec![text_run(
+            "Body",
+            12.0,
+            Rect::new(80.0, 700.0, 200.0, 712.0),
+            0,
+        )]);
+        pde.crop_box = Rect::new(10.0, 10.0, 10.0, 10.0);
+
+        let dom = dissect_page(&pde);
+        assert_eq!(dom.view_box, pde.media_box);
     }
 
     #[test]
@@ -1294,7 +1480,12 @@ mod tests {
         for (line_idx, &y) in ys.iter().enumerate() {
             if line_idx == 2 {
                 // Leading smaller superscript should not break paragraph merging.
-                elements.push(text_run("1", 8.0, Rect::new(72.0, y + 3.0, 78.0, y + 11.0), op));
+                elements.push(text_run(
+                    "1",
+                    8.0,
+                    Rect::new(72.0, y + 3.0, 78.0, y + 11.0),
+                    op,
+                ));
                 op += 1;
             }
             let words = [
@@ -1333,12 +1524,7 @@ mod tests {
                 Rect::new(72.0, 700.0, 280.0, 712.0),
                 0,
             ),
-            text_run(
-                "First block",
-                12.0,
-                Rect::new(72.0, 694.0, 280.0, 716.0),
-                1,
-            ),
+            text_run("First block", 12.0, Rect::new(72.0, 694.0, 280.0, 716.0), 1),
         ];
 
         let dom = dissect_page(&page(elements));
