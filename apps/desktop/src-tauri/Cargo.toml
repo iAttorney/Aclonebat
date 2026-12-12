@@ -3,6 +3,13 @@ name = "aclonebat-desktop"
 version = "0.1.0"
 edition = "2024"
 
+# The desktop app has its own dependency graph (Tauri) and is excluded from
+# the engine workspace, so it is an explicit standalone workspace root. This
+# keeps `cargo check --manifest-path apps/desktop/src-tauri/Cargo.toml`
+# resolvable from nested git worktrees, where the enclosing repository
+# workspace is further up the tree.
+[workspace]
+
 [build-dependencies]
 tauri-build = { version = "2", features = [] }
 

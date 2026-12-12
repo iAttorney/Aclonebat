@@ -1,6 +1,6 @@
 use std::collections::VecDeque;
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, OnceLock};
 
 use aclonebat_pde::Rect;
 use image::codecs::png::{CompressionType, FilterType, PngEncoder};
@@ -125,18 +125,19 @@ impl RenderCache {
 
 /// Process-wide PDFium binding. Binding loads the shared library, so it is
 /// done once and the handle is leaked to give documents a `'static` lifetime.
-static PDFIUM: Mutex<Option<&'static Pdfium>> = Mutex::new(None);
+/// A failed bind is cached too, so a missing library is reported on every call
+/// without retrying the load.
+static PDFIUM: OnceLock<Result<&'static Pdfium, String>> = OnceLock::new();
 
 fn shared_pdfium() -> Result<&'static Pdfium, RenderError> {
-    let mut guard = PDFIUM
-        .lock()
-        .map_err(|_| RenderError::LibraryUnavailable("PDFium binding lock poisoned".into()))?;
-    if let Some(pdfium) = *guard {
-        return Ok(pdfium);
+    let cached = PDFIUM.get_or_init(|| {
+        let bindings = bind_pdfium().map_err(|error| error.to_string())?;
+        Ok(&*Box::leak(Box::new(Pdfium::new(bindings))))
+    });
+    match cached {
+        Ok(pdfium) => Ok(pdfium),
+        Err(message) => Err(RenderError::LibraryUnavailable(message.clone())),
     }
-    let pdfium: &'static Pdfium = Box::leak(Box::new(Pdfium::new(bind_pdfium()?)));
-    *guard = Some(pdfium);
-    Ok(pdfium)
 }
 
 /// Lookup order:
