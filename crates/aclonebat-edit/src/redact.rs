@@ -8,7 +8,7 @@
 
 use std::collections::BTreeSet;
 
-use aclonebat_dissect::{PageDom, PageSpatialIndex};
+use aclonebat_dissect::{DomNode, NodeKind, PageDom, PageSpatialIndex};
 use aclonebat_pde::Rect;
 use serde::{Deserialize, Serialize};
 
@@ -19,12 +19,19 @@ pub struct RedactionPlan {
     pub node_ids: Vec<String>,
     pub op_indices: Vec<usize>,
     pub rects: Vec<Rect>,
+    /// `true` when a targeted node has no page-level operator indices (it
+    /// was drawn inside a Form XObject), so the page needs form-level
+    /// excision: pass `rects` *and* the patterns to
+    /// `aclonebat_pde::redact::redact_page_content_with_patterns`, which
+    /// removes the page-level `Do` of every affected form.
+    #[serde(default)]
+    pub needs_form_excision: bool,
 }
 
 /// Outcome of an executed redaction, for reporting to callers/LLMs.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RedactionReport {
-    /// Number of text operators physically excised (see
+    /// Number of operators physically excised or removed (see
     /// `aclonebat_pde::redact::redact_page_content`).
     pub excised_ops: usize,
     /// DOM node ids that were targeted.
@@ -35,14 +42,22 @@ pub struct RedactionReport {
 
 /// Plans a redaction over `dom`.
 ///
-/// A node is targeted when either
+/// A node of any kind (text, `TableCell`, `Table`, `Image`, `Graphic`) is
+/// targeted when either
 /// - its bounding box intersects any rectangle in `rects` (found with
 ///   [`PageSpatialIndex`]), or
-/// - its `text` contains any of `patterns` as a case-insensitive substring
-///   (empty patterns are ignored, so `""` cannot target everything).
+/// - its `text` (or, for tables, any cell text) contains any of `patterns`
+///   as a case-insensitive substring (empty patterns are ignored, so `""`
+///   cannot target everything).
+///
+/// A `Table` whose cells exist as `TableCell` nodes (ids prefixed
+/// `{table_id}/`) is not targeted itself: its cells are matched
+/// individually, so redacting one cell does not wipe the whole table.
 ///
 /// `node_ids` are deduplicated in DOM order and `op_indices` (the union of
 /// the targeted nodes' `source_op_indices`) are deduplicated and sorted.
+/// A targeted node without `source_op_indices` (drawn inside a Form
+/// XObject) sets [`RedactionPlan::needs_form_excision`].
 ///
 /// The plan's `rects` collect all of the caller's target rectangles,
 /// deduplicated in input order, ready to pass to
@@ -57,7 +72,7 @@ pub fn plan_redactions(dom: &PageDom, rects: &[Rect], patterns: &[String]) -> Re
     }
 
     for (node_index, node) in dom.nodes.iter().enumerate() {
-        if text_matches_any(node.text.as_deref(), &lowered) {
+        if node_matches_any(node, &lowered) {
             matched.insert(node_index);
         }
     }
@@ -66,12 +81,19 @@ pub fn plan_redactions(dom: &PageDom, rects: &[Rect], patterns: &[String]) -> Re
     // order, deduplicated.
     let mut node_ids: Vec<String> = Vec::new();
     let mut op_indices: Vec<usize> = Vec::new();
+    let mut needs_form_excision = false;
     for &node_index in &matched {
         let Some(node) = dom.nodes.get(node_index) else {
             continue;
         };
+        if node.kind == NodeKind::Table && has_cell_nodes(dom, &node.id) {
+            continue;
+        }
         if !node_ids.contains(&node.id) {
             node_ids.push(node.id.clone());
+        }
+        if node.source_op_indices.is_empty() {
+            needs_form_excision = true;
         }
         op_indices.extend(node.source_op_indices.iter().copied());
     }
@@ -89,18 +111,39 @@ pub fn plan_redactions(dom: &PageDom, rects: &[Rect], patterns: &[String]) -> Re
         node_ids,
         op_indices,
         rects: plan_rects,
+        needs_form_excision,
     }
 }
 
-/// Returns `true` iff no node in `reextracted_dom` contains any of
-/// `patterns` as a case-insensitive substring of its `text`. An empty
-/// pattern list (or only empty patterns) is trivially clean.
+/// Returns `true` iff no node in `reextracted_dom` of any kind (including
+/// `TableCell` nodes, table cell grids and nodes drawn inside forms)
+/// contains any of `patterns` as a case-insensitive substring of its text.
+/// An empty pattern list (or only empty patterns) is trivially clean.
 pub fn verify_redaction(reextracted_dom: &PageDom, patterns: &[String]) -> bool {
     let lowered = lowered_patterns(patterns);
     !reextracted_dom
         .nodes
         .iter()
-        .any(|node| text_matches_any(node.text.as_deref(), &lowered))
+        .any(|node| node_matches_any(node, &lowered))
+}
+
+/// `true` when the DOM holds `TableCell` nodes belonging to `table_id`.
+fn has_cell_nodes(dom: &PageDom, table_id: &str) -> bool {
+    let prefix = format!("{table_id}/");
+    dom.nodes
+        .iter()
+        .any(|node| node.kind == NodeKind::TableCell && node.id.starts_with(&prefix))
+}
+
+/// Matches a node's `text` and, for tables, every cell string.
+fn node_matches_any(node: &DomNode, lowered_patterns: &[String]) -> bool {
+    text_matches_any(node.text.as_deref(), lowered_patterns)
+        || node
+            .cells
+            .iter()
+            .flatten()
+            .flatten()
+            .any(|cell| text_matches_any(Some(cell), lowered_patterns))
 }
 
 fn lowered_patterns(patterns: &[String]) -> Vec<String> {
@@ -123,8 +166,6 @@ fn text_matches_any(text: Option<&str>, lowered_patterns: &[String]) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use aclonebat_dissect::{DomNode, NodeKind};
-
     use super::*;
 
     fn node(
@@ -242,6 +283,97 @@ mod tests {
         assert!(plan.node_ids.is_empty());
         assert!(plan.op_indices.is_empty());
         assert!(plan.rects.is_empty());
+    }
+
+    fn table_dom() -> PageDom {
+        let mut dom = sample_dom();
+        let mut table = node(
+            "p1/t4",
+            NodeKind::Table,
+            Rect::new(72.0, 100.0, 400.0, 200.0),
+            None,
+            vec![30, 31],
+        );
+        table.cells = Some(vec![vec!["Name".into(), "Account 123-SECRET".into()]]);
+        dom.nodes.push(table);
+        dom.nodes.push(node(
+            "p1/t4/r0c0",
+            NodeKind::TableCell,
+            Rect::new(72.0, 100.0, 200.0, 200.0),
+            Some("Name"),
+            vec![30],
+        ));
+        dom.nodes.push(node(
+            "p1/t4/r0c1",
+            NodeKind::TableCell,
+            Rect::new(200.0, 100.0, 400.0, 200.0),
+            Some("Account 123-SECRET"),
+            vec![31],
+        ));
+        dom.nodes.push(node(
+            "p1/g7",
+            NodeKind::Graphic,
+            Rect::new(500.0, 100.0, 600.0, 110.0),
+            None,
+            vec![40, 41],
+        ));
+        dom
+    }
+
+    #[test]
+    fn plan_targets_table_cells_not_whole_table_and_graphics() {
+        let dom = table_dom();
+        let plan = plan_redactions(&dom, &[], &["123-secret".into()]);
+        assert_eq!(plan.node_ids, vec!["p1/t4/r0c1"]);
+        assert_eq!(plan.op_indices, vec![31]);
+        assert!(!plan.needs_form_excision);
+
+        let rect = Rect::new(250.0, 105.0, 550.0, 160.0);
+        let plan = plan_redactions(&dom, &[rect], &[]);
+        assert_eq!(plan.node_ids, vec!["p1/t4/r0c1", "p1/g7"]);
+        assert_eq!(plan.op_indices, vec![31, 40, 41]);
+    }
+
+    #[test]
+    fn plan_targets_table_without_cell_nodes_via_cells_text() {
+        let mut dom = table_dom();
+        dom.nodes.retain(|n| n.kind != NodeKind::TableCell);
+        let plan = plan_redactions(&dom, &[], &["123-secret".into()]);
+        assert_eq!(plan.node_ids, vec!["p1/t4"]);
+        assert_eq!(plan.op_indices, vec![30, 31]);
+    }
+
+    #[test]
+    fn plan_flags_form_excision_for_nodes_without_op_indices() {
+        let mut dom = sample_dom();
+        dom.nodes.push(node(
+            "p1/p9",
+            NodeKind::Paragraph,
+            Rect::new(10.0, 10.0, 50.0, 20.0),
+            Some("form-drawn classified text"),
+            vec![],
+        ));
+        let plan = plan_redactions(&dom, &[], &["classified".into()]);
+        assert_eq!(plan.node_ids, vec!["p1/p9"]);
+        assert!(plan.op_indices.is_empty());
+        assert!(plan.needs_form_excision);
+
+        // ...and verification still sees form-drawn text.
+        assert!(!verify_redaction(&dom, &["classified".into()]));
+    }
+
+    #[test]
+    fn verify_catches_table_cell_and_table_grid_text() {
+        let dom = table_dom();
+        assert!(!verify_redaction(&dom, &["123-secret".into()]));
+
+        let mut cells_only = dom.clone();
+        cells_only.nodes.retain(|n| n.kind == NodeKind::TableCell);
+        assert!(!verify_redaction(&cells_only, &["123-secret".into()]));
+
+        let mut grid_only = dom.clone();
+        grid_only.nodes.retain(|n| n.kind == NodeKind::Table);
+        assert!(!verify_redaction(&grid_only, &["123-secret".into()]));
     }
 
     #[test]
