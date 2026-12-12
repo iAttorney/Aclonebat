@@ -490,361 +490,52 @@ button:disabled {
   will-change: transform;
 }
 
-/* While the preview is scaled the boxes no longer match the committed layout,
-   so they must not swallow clicks until the new size is committed. */
-.page-wrap.is-zooming .overlay-layer,
-.page-wrap.is-zooming .overlay-node {
-  pointer-events: none;
+.stage, .inspector {
+  contain: layout style paint;
 }
 
-.page-wrap.is-zooming .overlay-node {
-  transition: none;
-}
-
-.page-image {
-  display: block;
+.page-image, #overlayCanvas {
+  position: absolute;
+  inset: 0;
   width: 100%;
-  height: auto;
+  height: 100%;
   user-select: none;
 }
 
-.overlay-layer {
-  position: absolute;
-  inset: 0;
-}
-
-.overlay-node {
-  position: absolute;
-  padding: 0;
-  border: 1px solid var(--kind-color, var(--accent));
-  border-radius: 2px;
-  background: var(--kind-fill, rgba(91, 140, 255, 0.04));
-  cursor: pointer;
-  /* --box-z is set by app.js from the bbox area (smaller boxes stack higher).
-     Hover and selection never raise a box: a raised container would cover the
-     boxes nested inside it and make them unclickable. */
-  z-index: var(--box-z, 1);
-  transition: background-color 120ms var(--ease-out), border-color 120ms var(--ease-out);
-}
-
-.overlay-node:hover {
-  background: var(--kind-fill-hover, rgba(91, 140, 255, 0.16));
-}
-
-.overlay-node:focus-visible {
-  outline: 2px solid #ffffff;
-  outline-offset: 1px;
-}
-
-/* Selection is drawn with an outline only, so the selected box keeps its
-   stacking order and the boxes nested inside it stay reachable. */
-.overlay-node--selected {
-  border-width: 2px;
-  outline: 2px solid var(--text);
-  outline-offset: 1px;
-  background: var(--kind-fill-hover, rgba(91, 140, 255, 0.16));
-}
-
-.overlay-node--search-match {
-  border-color: var(--warning);
-  border-width: 2px;
-  background: var(--warning-soft);
-  box-shadow: 0 0 0 2px rgba(245, 184, 76, 0.45);
-}
-
-.overlay-node--search-active {
-  outline: 2px solid var(--warning);
-  outline-offset: 1px;
-  background: rgba(245, 184, 76, 0.30);
-  box-shadow: 0 0 0 3px rgba(245, 184, 76, 0.55);
-}
-
-/* Only the box under the pointer is lifted, and only while it is being dragged. */
-.overlay-node--dragging,
-.overlay-node--dragging:hover {
-  z-index: 9999;
-  cursor: grabbing;
-}
-
-/* Read-only nodes come from Form XObjects and cannot be edited or moved. */
-.overlay-node--readonly {
-  border-style: dashed;
-}
-
-/* Tables are click-through so their cells stay selectable; only the thin edges
-   hit-test (app.js appends one .overlay-edge span per side). */
-.overlay-edge {
-  position: absolute;
-  display: block;
-  pointer-events: auto;
-}
-
-.overlay-edge:hover {
-  background: var(--kind-fill-hover, rgba(91, 140, 255, 0.16));
-}
-
-.overlay-edge--top,
-.overlay-edge--bottom {
-  left: 0;
-  right: 0;
-  height: 6px;
-}
-
-.overlay-edge--top {
-  top: 0;
-}
-
-.overlay-edge--bottom {
-  bottom: 0;
-}
-
-.overlay-edge--left,
-.overlay-edge--right {
-  top: 0;
-  bottom: 0;
-  width: 6px;
-}
-
-.overlay-edge--left {
-  left: 0;
-}
-
-.overlay-edge--right {
-  right: 0;
-}
-
-/* Labels stay out of the way until a box is hovered, focused, or selected. */
-.overlay-node-label {
-  position: absolute;
-  bottom: 100%;
-  left: -1px;
-  max-width: 100%;
-  padding: 1px 5px;
-  border-radius: 3px 3px 0 0;
-  background: var(--kind-color, var(--accent));
-  color: #14161a;
-  font-family: ui-monospace, "Cascadia Mono", Consolas, monospace;
-  font-size: 10px;
-  font-weight: 650;
-  line-height: 1.5;
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  pointer-events: none;
-  opacity: 0;
-  transition: opacity 120ms var(--ease-out);
-}
-
-.overlay-node:hover .overlay-node-label,
-.overlay-node:focus-visible .overlay-node-label,
-.overlay-node--selected .overlay-node-label {
-  opacity: 1;
-}
-
-/* Move mode (M): drag a box to reposition its PDF content. */
-.page-wrap.is-move-mode .overlay-node {
-  cursor: grab;
+.page-wrap.is-move-mode #overlayCanvas {
   touch-action: none;
 }
 
-.page-wrap.is-move-mode .overlay-node--dragging,
-.page-wrap.is-dragging .overlay-node {
-  cursor: grabbing;
+#editTextarea {
+  position: absolute;
+  resize: none;
+  padding: 0;
+  border: none;
+  outline: 2px solid #3363d6;
+  background: #fffef9;
+  color: #191c21;
+  font-family: Arial, sans-serif;
+  scrollbar-width: none;
 }
-
-.overlay-node[data-kind="heading"] {
-  --kind-color: var(--kind-heading);
-  --kind-fill: rgba(245, 165, 36, 0.04);
-  --kind-fill-hover: rgba(245, 165, 36, 0.16);
-}
-
-.overlay-node[data-kind="paragraph"] {
-  --kind-color: var(--kind-paragraph);
-  --kind-fill: rgba(91, 140, 255, 0.04);
-  --kind-fill-hover: rgba(91, 140, 255, 0.16);
-}
-
-.overlay-node[data-kind="list_item"] {
-  --kind-color: var(--kind-list-item);
-  --kind-fill: rgba(92, 199, 143, 0.04);
-  --kind-fill-hover: rgba(92, 199, 143, 0.16);
-}
-
-.overlay-node[data-kind="image"] {
-  --kind-color: var(--kind-image);
-  --kind-fill: rgba(177, 140, 255, 0.04);
-  --kind-fill-hover: rgba(177, 140, 255, 0.16);
-}
-
-.overlay-node[data-kind="table"] {
-  --kind-color: var(--kind-table);
-  --kind-fill: transparent;
-  --kind-fill-hover: rgba(143, 155, 179, 0.14);
-  /* The table body must not swallow the clicks meant for its cells. */
-  pointer-events: none;
-  border-style: dashed;
-}
-
-.overlay-node[data-kind="table_cell"] {
-  --kind-color: var(--kind-table);
-  --kind-fill: rgba(143, 155, 179, 0.03);
-  --kind-fill-hover: rgba(143, 155, 179, 0.14);
-  border-color: rgba(143, 155, 179, 0.45);
-}
-
-/* Graphics are faint background furniture: visible, never in the way, and only
-   interactive in Move mode (where the faint boxes become grabbable). */
-.overlay-node[data-kind="graphic"] {
-  --kind-color: var(--kind-graphic);
-  --kind-fill: rgba(79, 196, 207, 0.03);
-  --kind-fill-hover: rgba(79, 196, 207, 0.14);
-  pointer-events: none;
-  border-style: dashed;
-  opacity: 0.28;
-}
-
-.page-wrap.is-move-mode .overlay-node[data-kind="table"],
-.page-wrap.is-move-mode .overlay-node[data-kind="graphic"] {
-  pointer-events: auto;
-  border-style: solid;
-}
-
-.page-wrap.is-move-mode .overlay-node[data-kind="graphic"] {
-  opacity: 0.85;
-}
-
-.page-wrap.is-move-mode .overlay-node[data-kind="graphic"]:hover {
-  opacity: 1;
-}
-
-/* Inline node edit panel */
 
 .edit-panel {
-  flex: none;
-  padding: 12px 16px 14px;
-  border-top: 1px solid var(--border-strong);
+  overflow: auto;
+  position: absolute;
+  z-index: 3;
+  width: min(370px, 100%);
+  padding: 5px;
   background: var(--panel);
-}
-
-.edit-panel-head {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 10px;
-}
-
-.edit-panel-title {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  min-width: 0;
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius);
+  box-shadow: 0 4px 14px #0004;
 }
 
 .edit-node-id {
-  font-size: 13px;
-  font-weight: 650;
+  flex: 1;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
-}
-
-.kind-chip {
-  display: inline-flex;
-  align-items: center;
-  padding: 2px 8px;
-  border-radius: 999px;
   font-size: 11px;
-  font-weight: 650;
-  letter-spacing: 0.02em;
-  text-transform: capitalize;
-  background: var(--accent-soft);
-  color: var(--accent-strong);
-  white-space: nowrap;
-}
-
-.kind-chip[data-kind="heading"] {
-  background: rgba(245, 165, 36, 0.16);
-  color: var(--kind-heading);
-}
-
-.kind-chip[data-kind="paragraph"] {
-  background: rgba(91, 140, 255, 0.16);
-  color: var(--kind-paragraph);
-}
-
-.kind-chip[data-kind="image"] {
-  background: rgba(177, 140, 255, 0.16);
-  color: var(--kind-image);
-}
-
-.kind-chip[data-kind="list_item"] {
-  background: rgba(92, 199, 143, 0.16);
-  color: var(--kind-list-item);
-}
-
-.kind-chip[data-kind="table"],
-.kind-chip[data-kind="table_cell"] {
-  background: rgba(143, 155, 179, 0.16);
-  color: var(--kind-table);
-}
-
-.kind-chip[data-kind="graphic"] {
-  background: rgba(79, 196, 207, 0.16);
-  color: var(--kind-graphic);
-}
-
-.edit-meta {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 6px 28px;
-  margin: 10px 0 12px;
-}
-
-.edit-meta div {
-  display: flex;
-  gap: 8px;
-  align-items: baseline;
-}
-
-.edit-meta dt {
-  color: var(--faint);
-  font-size: 12px;
-  font-weight: 600;
-}
-
-.edit-meta dd {
-  margin: 0;
-  color: var(--muted);
-  font-size: 12.5px;
-}
-
-/* Explains why a node cannot be edited or moved (read-only, no text, ...). */
-.edit-note {
-  margin: 0 0 12px;
-  padding: 8px 10px;
-  border-left: 2px solid var(--border-strong);
-  border-radius: 0 var(--radius-sm) var(--radius-sm) 0;
-  background: var(--panel-2);
-  color: var(--muted);
-  font-size: 12.5px;
-  line-height: 1.5;
-}
-
-.edit-textarea {
-  width: 100%;
-  min-height: 68px;
-  padding: 9px 10px;
-  border: 1px solid var(--border-strong);
-  border-radius: var(--radius-sm);
-  background: #111318;
-  color: var(--text);
-  font-size: 13.5px;
-  line-height: 1.55;
-  resize: vertical;
-}
-
-.edit-textarea:disabled {
-  color: var(--faint);
 }
 
 .edit-report {
@@ -874,11 +565,11 @@ button:disabled {
 
 .edit-actions {
   display: flex;
-  gap: 8px;
-  margin-top: 12px;
+  align-items: center;
+  gap: 4px;
 }
 
-/* Inspector */
+.edit-actions .btn { padding: 4px 8px; }
 
 .inspector {
   display: flex;
@@ -960,16 +651,16 @@ button:disabled {
   padding: 2px 10px 14px;
 }
 
-.tree-group {
-  margin-top: 10px;
+.tree-view { overflow-anchor: none; }
+.tree-view > :is(.tree-row, .tree-table-head, .tree-group-title) {
+  height: var(--row-height);
+  margin: 0;
 }
-
-.tree-group:first-child {
-  margin-top: 2px;
-}
+.tree-view > .tree-row[data-kind="table_cell"] { padding-left: 26px; }
 
 .tree-group-title {
-  margin: 0 0 5px;
+  display: flex;
+  align-items: center;
   padding: 0 6px;
   color: var(--faint);
   font-size: 11px;
@@ -1046,10 +737,6 @@ button:disabled {
 }
 
 /* A table row expands into its cells, indented under a disclosure toggle. */
-.tree-table {
-  margin-bottom: 4px;
-}
-
 .tree-table-head {
   display: flex;
   align-items: flex-start;
@@ -1085,16 +772,6 @@ button:disabled {
 
 .tree-toggle[aria-expanded="true"] {
   transform: rotate(90deg);
-}
-
-.tree-children {
-  margin: 3px 0 8px 13px;
-  padding-left: 9px;
-  border-left: 1px solid var(--border);
-}
-
-.tree-children .tree-row {
-  margin-bottom: 3px;
 }
 
 .tree-empty {

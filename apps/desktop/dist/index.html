@@ -75,10 +75,10 @@
             id="xrayBtn"
             class="btn btn-toggle"
             type="button"
-            aria-pressed="true"
-            title="Toggle X-Ray Semantic DOM overlay (X)"
+            aria-pressed="false"
+            title="Switch between Direct Edit and X-Ray overlay (X)"
           >
-            X-Ray
+            <span id="editMode">Direct Edit</span>
             <kbd class="kbd">X</kbd>
           </button>
           <button
@@ -188,47 +188,25 @@
                 <li><kbd class="kbd">Ctrl+F</kbd> Search the document</li>
                 <li><kbd class="kbd">Ctrl+Z</kbd> Undo the last edit on this page</li>
                 <li><kbd class="kbd">Ctrl+Scroll</kbd> Zoom the page</li>
-                <li>Click a highlighted block on the page to edit its text</li>
+                <li>Click text on the page to edit its text</li>
               </ul>
             </div>
 
             <div id="pageWrap" class="page-wrap" hidden>
               <img id="pageImage" class="page-image" alt="Rendered PDF page" draggable="false" />
-              <div id="overlayLayer" class="overlay-layer" aria-label="Semantic DOM overlay"></div>
+              <canvas id="overlayCanvas" aria-label="PDF selection and editing"></canvas>
+              <textarea id="editTextarea" aria-label="Edit selected text" spellcheck="false" hidden></textarea>
             </div>
           </div>
 
           <section id="editPanel" class="edit-panel" aria-label="Node editor" hidden>
-            <div class="edit-panel-head">
-              <div class="edit-panel-title">
-                <span id="editNodeKind" class="kind-chip">paragraph</span>
-                <code id="editNodeId" class="edit-node-id">node</code>
-              </div>
-              <button id="editCloseBtn" class="btn btn-icon" type="button" aria-label="Close node editor">×</button>
-            </div>
-
-            <dl class="edit-meta">
-              <div>
-                <dt>Font</dt>
-                <dd id="editFontStyle">—</dd>
-              </div>
-              <div>
-                <dt>Bounding box (PDF pts)</dt>
-                <dd id="editBbox">—</dd>
-              </div>
-            </dl>
-
-            <p id="editNote" class="edit-note" role="note" hidden></p>
-
-            <label class="field-label" for="editTextarea">Text</label>
-            <textarea id="editTextarea" class="edit-textarea" rows="3" spellcheck="false"></textarea>
-
-            <div id="editReport" class="edit-report" role="status" hidden></div>
-
             <div class="edit-actions">
-              <button id="dryRunBtn" class="btn" type="button">Dry-run</button>
-              <button id="applyBtn" class="btn btn-primary" type="button">Apply</button>
+              <code id="editNodeId" class="edit-node-id"></code>
+              <button id="applyBtn" class="btn btn-primary" type="button" title="Apply (Ctrl+Enter)">Apply</button>
+              <button id="dryRunBtn" class="btn" type="button">Dry-Run</button>
+              <button id="editCloseBtn" class="btn" type="button" title="Cancel (Esc)">Cancel</button>
             </div>
+            <div id="editReport" class="edit-report" role="status" hidden></div>
           </section>
         </main>
 

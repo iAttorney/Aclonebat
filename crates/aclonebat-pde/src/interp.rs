@@ -2,7 +2,7 @@
 //! elements (text runs, painted paths, images) in user space, recursing into
 //! Form XObjects.
 
-use std::rc::Rc;
+use std::sync::Arc;
 
 use lopdf::content::{Content, Operation};
 use lopdf::{Dictionary, Document, Object, ObjectId};
@@ -24,7 +24,7 @@ struct GState {
     ctm: [f32; 6],
     text_matrix: [f32; 6],
     line_matrix: [f32; 6],
-    font: Option<Rc<FontInfo>>,
+    font: Option<Arc<FontInfo>>,
     font_name: String,
     font_size: f32,
     leading: f32,
@@ -60,10 +60,10 @@ impl GState {
         self.set_line(mul_matrix(translation(0.0, -self.leading), self.line_matrix));
     }
 
-    fn font(&self) -> Rc<FontInfo> {
+    fn font(&self) -> Arc<FontInfo> {
         self.font
             .clone()
-            .unwrap_or_else(|| Rc::new(FontInfo::unknown(&self.font_name)))
+            .unwrap_or_else(|| Arc::new(FontInfo::unknown(&self.font_name)))
     }
 }
 
@@ -122,10 +122,10 @@ pub(crate) struct Interpreter<'a> {
 }
 
 impl<'a> Interpreter<'a> {
-    pub(crate) fn new(doc: &'a Document) -> Self {
+    pub(crate) fn new(doc: &'a Document, cache: &'a mut crate::FontCache) -> Self {
         Self {
             doc,
-            fonts: FontResolver::new(doc),
+            fonts: FontResolver::new(doc, cache),
             elements: Vec::new(),
             form_stack: Vec::new(),
             form_do: None,

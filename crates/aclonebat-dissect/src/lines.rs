@@ -103,11 +103,14 @@ impl<'a> Line<'a> {
 }
 
 pub(crate) fn join_run_text(runs: &[&TextRun]) -> String {
-    runs.iter()
-        .map(|run| run.text.trim())
-        .filter(|text| !text.is_empty())
-        .collect::<Vec<_>>()
-        .join(" ")
+    let mut text = String::new();
+    for part in runs.iter().map(|run| run.text.trim()).filter(|s| !s.is_empty()) {
+        if !text.is_empty() {
+            text.push(' ');
+        }
+        text.push_str(part);
+    }
+    text
 }
 
 pub(crate) fn union_bbox(boxes: impl Iterator<Item = Rect>) -> Rect {

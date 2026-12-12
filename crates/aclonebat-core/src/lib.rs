@@ -81,6 +81,7 @@ struct EditedSnapshot {
 pub struct DocumentSession {
     source_path: PathBuf,
     cos: CosDocument,
+    fonts: aclonebat_pde::FontCache,
     original_doms: HashMap<u32, PageDom>,
     dom_cache: HashMap<u32, PageDom>,
     undo_stacks: HashMap<u32, UndoStack>,
@@ -109,6 +110,7 @@ impl DocumentSession {
         Self {
             source_path,
             cos,
+            fonts: aclonebat_pde::FontCache::default(),
             original_doms: HashMap::new(),
             dom_cache: HashMap::new(),
             undo_stacks: HashMap::new(),
@@ -135,9 +137,9 @@ impl DocumentSession {
 
     pub fn inspect_page(&mut self, page_number: u32) -> Result<&PageDom, CoreError> {
         if !self.dom_cache.contains_key(&page_number) {
-            let pde = extract_page_pde(&self.cos, page_number)?;
+            let pde =
+                aclonebat_pde::extract_page_with_fonts(&self.cos, page_number, &mut self.fonts)?;
             let dom = dissect_page(&pde);
-            self.original_doms.insert(page_number, dom.clone());
             self.dom_cache.insert(page_number, dom);
         }
         Ok(&self.dom_cache[&page_number])
@@ -177,10 +179,17 @@ impl DocumentSession {
             .dom_cache
             .get_mut(&page_number)
             .expect("inspect_page caches the page DOM");
+        // Inspecting or searching a page needs only one DOM. Keep a baseline
+        // for write-back only when a transaction can modify the page.
+        if !dry_run {
+            self.original_doms
+                .entry(page_number)
+                .or_insert_with(|| dom.clone());
+        }
         let undo = self.undo_stacks.entry(page_number).or_default();
         let report = apply_dom_edits(dom, ops, dry_run, Some(undo))?;
         if !dry_run {
-            self.bump_revision();
+            self.bump_revision(page_number);
         }
         Ok(report)
     }
@@ -192,7 +201,7 @@ impl DocumentSession {
             .or_default()
             .pop()?;
         self.dom_cache.insert(page_number, prev);
-        self.bump_revision();
+        self.bump_revision(page_number);
         Ok(())
     }
 
@@ -224,7 +233,10 @@ impl DocumentSession {
         if self.page_has_pending_edits(page_number) {
             return Err(CoreError::PendingEdits(page_number));
         }
-        let original = &self.original_doms[&page_number];
+        let original = self
+            .original_doms
+            .get(&page_number)
+            .unwrap_or(&self.dom_cache[&page_number]);
         let plan = plan_redactions(original, rects, patterns);
         let outcome = redact_page_content_with_patterns(
             &mut self.cos,
@@ -244,7 +256,7 @@ impl DocumentSession {
         self.original_doms.remove(&page_number);
         self.undo_stacks.remove(&page_number);
         self.redacted = true;
-        self.bump_revision();
+        self.bump_revision(page_number);
 
         let refreshed = self.inspect_page(page_number)?;
         let verified_clean = verify_redaction(refreshed, patterns);
@@ -316,8 +328,9 @@ impl DocumentSession {
         })
     }
 
-    fn bump_revision(&mut self) {
+    fn bump_revision(&mut self, page_number: u32) {
         self.revision += 1;
+        self.render_cache.advance_revision(page_number, self.revision);
         self.edited = None;
     }
 
@@ -356,7 +369,7 @@ impl DocumentSession {
     fn build_edited_document(&self) -> Result<(CosDocument, Vec<String>), CoreError> {
         let mut doc = self.cos.clone();
         let mut warnings = Vec::new();
-        let mut pages: Vec<u32> = self.dom_cache.keys().copied().collect();
+        let mut pages: Vec<u32> = self.original_doms.keys().copied().collect();
         pages.sort_unstable();
         for page_number in pages {
             let (Some(orig), Some(curr)) = (

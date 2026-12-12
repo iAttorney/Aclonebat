@@ -110,6 +110,17 @@ impl RenderCache {
         self.entries.push_back((key, png));
     }
 
+    /// A page-local transaction leaves other pages' pixels unchanged.
+    pub fn advance_revision(&mut self, changed_page: u32, revision: u64) {
+        self.entries.retain_mut(|(key, _)| {
+            if key.page_number == changed_page {
+                return false;
+            }
+            key.revision = revision;
+            true
+        });
+    }
+
     pub fn clear(&mut self) {
         self.entries.clear();
     }

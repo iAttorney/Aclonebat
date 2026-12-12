@@ -6,10 +6,11 @@
 use std::collections::{BTreeMap, HashSet};
 
 use aclonebat_pde::{PathElement, Rect, TextRun};
+use rstar::{AABB, RTree};
 
 use crate::lines::{Line, dominant_run, group_runs_into_lines, sort_reading_order, union_bbox};
 use crate::rules::{Rule, Rules};
-use crate::{DomNode, NodeGroup, NodeKind, TextStyle, UnionFind};
+use crate::{DomNode, NodeGroup, NodeKind, SpatialNode, TextStyle, UnionFind};
 
 /// Rules whose ends are this close (pt) to another rule are connected.
 const CONNECT_TOLERANCE: f32 = 2.0;
@@ -330,6 +331,18 @@ pub(crate) fn extract_ruled_tables<'a>(
         };
     }
 
+    // Query candidate grids once per run or path. Keep the original
+    // first-grid precedence even when components overlap.
+    let index = RTree::bulk_load(
+        grids
+            .iter()
+            .enumerate()
+            .map(|(node_index, grid)| SpatialNode {
+                node_index,
+                bbox: grid.bbox,
+            })
+            .collect(),
+    );
     let mut assigned: Vec<Vec<Vec<&'a TextRun>>> = grids
         .iter()
         .map(|grid| vec![Vec::new(); grid.cells.len()])
@@ -338,32 +351,48 @@ pub(crate) fn extract_ruled_tables<'a>(
     for run in runs {
         let cx = (run.bbox.x0 + run.bbox.x1) / 2.0;
         let cy = (run.bbox.y0 + run.bbox.y1) / 2.0;
-        let hit = grids
-            .iter()
-            .enumerate()
-            .find_map(|(g, grid)| grid.locate(cx, cy).map(|cell| (g, cell)));
+        let hit = index
+            .locate_in_envelope_intersecting(&AABB::from_point([cx, cy]))
+            .map(|entry| entry.node_index)
+            .min()
+            .and_then(|g| grids[g].locate(cx, cy).map(|cell| (g, cell)));
         match hit {
             Some((g, cell)) => assigned[g][cell].push(run),
             None => leftover_runs.push(run),
         }
     }
 
+    let accepted: Vec<bool> = assigned
+        .iter()
+        .map(|cells| cells.iter().filter(|runs| !runs.is_empty()).take(2).count() == 2)
+        .collect();
+    let mut borders = vec![Vec::new(); grids.len()];
+    for (i, path) in paths.iter().enumerate() {
+        let b = path.bbox;
+        let region = AABB::from_corners(
+            [b.x0 - BORDER_MARGIN, b.y0 - BORDER_MARGIN],
+            [b.x1 + BORDER_MARGIN, b.y1 + BORDER_MARGIN],
+        );
+        let owner = index
+            .locate_in_envelope_intersecting(&region)
+            .map(|entry| entry.node_index)
+            .filter(|&g| accepted[g] && contains(grids[g].bbox, b, BORDER_MARGIN))
+            .min();
+        if let Some(g) = owner {
+            consumed_paths[i] = true;
+            if !path.in_form {
+                borders[g].push(path.op_index);
+            }
+        }
+    }
+
     let mut groups = Vec::new();
-    for (grid, cell_runs) in grids.iter().zip(assigned) {
-        let non_empty = cell_runs.iter().filter(|runs| !runs.is_empty()).count();
-        if non_empty < 2 {
+    for (g, (grid, cell_runs)) in grids.iter().zip(assigned).enumerate() {
+        if !accepted[g] {
             leftover_runs.extend(cell_runs.into_iter().flatten());
             continue;
         }
-        let mut border_ops = Vec::new();
-        for (path, consumed) in paths.iter().zip(consumed_paths.iter_mut()) {
-            if !*consumed && contains(grid.bbox, path.bbox, BORDER_MARGIN) {
-                *consumed = true;
-                if !path.in_form {
-                    border_ops.push(path.op_index);
-                }
-            }
-        }
+        let mut border_ops = std::mem::take(&mut borders[g]);
         border_ops.sort_unstable();
         border_ops.dedup();
         let cells = grid
@@ -435,21 +464,18 @@ fn continuation_columns(line: &Line, starts: &[f32], tolerance: f32) -> Option<V
 
 /// Two-segment rows split by a clean gutter whose segments are long text
 /// lines are column text, not a two-column table.
-fn is_column_text_rows(rows: &[&Line<'_>], gutter: Option<(f32, f32)>) -> bool {
+fn is_column_text_row(row: &Line<'_>, gutter: Option<(f32, f32)>) -> bool {
     let Some((gutter_left, gutter_right)) = gutter else {
         return false;
     };
-    rows.iter().all(|row| {
-        let segments = &row.segments;
-        segments.len() == 2
-            && segments[0].bbox.x1 <= gutter_left
-            && segments[1].bbox.x0 >= gutter_right
-            && segments.iter().all(|segment| {
-                let words = segment.text.split_whitespace().count();
-                let width = segment.bbox.x1 - segment.bbox.x0;
-                words >= 4 || width >= 120.0
-            })
-    })
+    let segments = &row.segments;
+    segments.len() == 2
+        && segments[0].bbox.x1 <= gutter_left
+        && segments[1].bbox.x0 >= gutter_right
+        && segments.iter().all(|segment| {
+            segment.bbox.x1 - segment.bbox.x0 >= 120.0
+                || segment.text.split_whitespace().nth(3).is_some()
+        })
 }
 
 /// One table row: (line index, column of each segment) per member line.
@@ -559,14 +585,26 @@ pub(crate) fn extract_whitespace_tables<'a>(
             .last()
             .and_then(|row| row.last())
             .map_or(i + 1, |(idx, _)| idx + 1);
-        let head_lines: Vec<&Line<'_>> = rows.iter().map(|row| &lines[row[0].0]).collect();
-        if rows.len() >= 2 && !is_column_text_rows(&head_lines, gutter) {
-            groups.push(whitespace_table_group(&lines, &rows, starts.len()));
-            consumed[i..end].fill(true);
-            i = end;
-        } else {
+        if rows.len() < 2 {
             i += 1;
+            continue;
         }
+        if rows.iter().all(|row| is_column_text_row(&lines[row[0].0], gutter)) {
+            // A later head with the same starts and font size would collect
+            // the same suffix. Avoid rescanning every line of aligned prose.
+            let font_size = lines[i].font_size;
+            i += 1;
+            while i < end
+                && lines[i].font_size == font_size
+                && lines[i].segments.iter().map(|s| s.bbox.x0).eq(starts.iter().copied())
+            {
+                i += 1;
+            }
+            continue;
+        }
+        groups.push(whitespace_table_group(&lines, &rows, starts.len()));
+        consumed[i..end].fill(true);
+        i = end;
     }
     let remaining = lines
         .into_iter()

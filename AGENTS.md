@@ -40,5 +40,7 @@ This file defines mandatory coding standards and architectural invariants for al
 - **Desktop UI**: Tauri v2 (`tauri`)
 
 ## 4. Verification & Testing
-- Every crate in `crates/` should have focused unit tests covering its public API.
+- **Prefer end-to-end (E2E) tests over granular unit tests.**
+  - Do not write unit tests for every small helper or isolated feature.
+  - Focus test coverage on realistic E2E flows (e.g., open → dissect → edit/move/redact → save → reload & verify, plus desktop UI E2E checks for user interactions).
 - Run `cargo test --workspace` and `cargo clippy --workspace --all-targets` before considering a change complete.

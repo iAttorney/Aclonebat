@@ -15,6 +15,7 @@
 //!   so following text on the same line keeps its position.
 //! * A targeted `Do` (image/Form XObject) is wrapped as
 //!   `q 1 0 0 1 delta cm Do Q`.
+//! * A painted path moves by translating its construction coordinates.
 //! * A deleted text-showing operator is emptied (keeping its advance) so the
 //!   glyphs disappear without reflowing the rest of the line. Deleting any
 //!   other operator removes it, and deleting a painting operator also drops
@@ -25,7 +26,7 @@
 //! [`PdeError::Unencodable`] instead of writing garbage bytes.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::rc::Rc;
+use std::sync::Arc;
 
 use aclonebat_cos::CosDocument;
 use lopdf::content::{Content, Operation};
@@ -76,7 +77,7 @@ pub(crate) struct EditOutcome {
 #[derive(Debug, Clone)]
 struct OpState {
     in_text: bool,
-    font: Option<Rc<FontInfo>>,
+    font: Option<Arc<FontInfo>>,
     font_name: String,
     font_size: f32,
     h_scale: f32,
@@ -92,10 +93,10 @@ struct OpState {
 }
 
 impl OpState {
-    fn font(&self) -> Rc<FontInfo> {
+    fn font(&self) -> Arc<FontInfo> {
         self.font
             .clone()
-            .unwrap_or_else(|| Rc::new(FontInfo::unknown(&self.font_name)))
+            .unwrap_or_else(|| Arc::new(FontInfo::unknown(&self.font_name)))
     }
 }
 
@@ -106,7 +107,7 @@ struct PageState {
     ctm: [f32; 6],
     text_matrix: [f32; 6],
     line_matrix: [f32; 6],
-    font: Option<Rc<FontInfo>>,
+    font: Option<Arc<FontInfo>>,
     font_name: String,
     font_size: f32,
     leading: f32,
@@ -153,9 +154,11 @@ impl PageState {
     /// Restores the graphics state saved by `q`. Text and line matrices are
     /// not part of the graphics state and must survive.
     fn restore(&mut self, saved: PageState) {
+        let first_path_op = self.first_path_op;
         let text_matrix = self.text_matrix;
         let line_matrix = self.line_matrix;
         *self = saved;
+        self.first_path_op = first_path_op;
         self.text_matrix = text_matrix;
         self.line_matrix = line_matrix;
     }
@@ -267,7 +270,7 @@ pub fn apply_page_op_edits(
 /// translation in PDF user space. All indices of one entry share that delta;
 /// an index listed twice keeps its last delta. Entries whose delta is
 /// negligible on both axes are skipped, as are indices that do not identify
-/// a text-showing operator inside `BT..ET` or a `Do` operator outside it. If no
+/// a text-showing operator, a painted path or a `Do` operator. If no
 /// operator is moved the content stream is not rewritten.
 ///
 /// Returns the number of moved operators.
@@ -326,7 +329,8 @@ pub(crate) fn apply_edits(
     // Collect the state in front of every operator of the original stream.
     let states = {
         let resources = page_resources(doc.inner(), page_id);
-        let mut fonts = FontResolver::new(doc.inner());
+        let mut cache = crate::FontCache::default();
+        let mut fonts = FontResolver::new(doc.inner(), &mut cache);
         let mut state = PageState::new();
         let mut stack: Vec<PageState> = Vec::new();
         let mut states = Vec::with_capacity(operations.len());
@@ -354,7 +358,7 @@ pub(crate) fn apply_edits(
     let mut replaced = 0usize;
     let mut moved = 0usize;
 
-    for (index, op) in operations.iter().enumerate() {
+    for (index, mut op) in operations.into_iter().enumerate() {
         if deletions.skip.contains(&index) {
             continue;
         }
@@ -363,14 +367,14 @@ pub(crate) fn apply_edits(
         if is_text_show(&op.operator) {
             // A deletion wins: the replacement is reported as ignored below.
             let emitted = if deletions.text.contains(&index) {
-                with_text(op, Vec::new(), false)
+                with_text(&op, Vec::new(), false)
             } else if let Some(text) = replacement_text.remove(&index) {
                 let font = state.font();
                 let encoded = encode_text(&font, &text)?;
                 replaced += 1;
-                with_text(op, encoded, font.is_two_byte())
+                with_text(&op, encoded, font.is_two_byte())
             } else {
-                op.clone()
+                op
             };
             match delta {
                 Some((dx, dy)) => {
@@ -391,11 +395,27 @@ pub(crate) fn apply_edits(
                 let (tx, ty) = to_local_delta(state.ctm, dx, dy);
                 output.push(Operation::new("q", vec![]));
                 output.push(cm_op(tx, ty));
-                output.push(op.clone());
+                output.push(op);
                 output.push(Operation::new("Q", vec![]));
                 moved += 1;
             }
-            _ => output.push(op.clone()),
+            Some((dx, dy)) => {
+                // Translate construction points in their own CTM. Rectangle
+                // width and height are lengths, so only move its origin.
+                let (tx, ty) = to_local_delta(state.ctm, dx, dy);
+                let count = if op.operator == "re" {
+                    2
+                } else {
+                    op.operands.len()
+                };
+                let offsets = [tx, ty].into_iter().cycle();
+                for (operand, delta) in op.operands.iter_mut().take(count).zip(offsets) {
+                    *operand = Object::Real(operand.as_float()? + delta);
+                }
+                output.push(op);
+                moved += 1;
+            }
+            None => output.push(op),
         }
     }
 
@@ -517,6 +537,17 @@ fn resolve_moves(
                 continue;
             };
             let state = &states[index];
+            if is_path_paint(&op.operator)
+                && op.operator != "n"
+                && let Some(first) = state.first_path_op
+            {
+                for (offset, part) in operations[first..index].iter().enumerate() {
+                    if matches!(part.operator.as_str(), "m" | "l" | "c" | "v" | "y" | "re") {
+                        moves.insert(first + offset, (*dx, *dy));
+                    }
+                }
+                continue;
+            }
             let movable = if state.in_text {
                 is_text_show(&op.operator)
             } else {
@@ -526,7 +557,7 @@ fn resolve_moves(
                 moves.insert(index, (*dx, *dy));
             } else {
                 diagnostics.push(format!(
-                    "move ignored: operator {index} is not a movable text or Do operator"
+                    "move ignored: operator {index} is not a movable text, path or Do operator"
                 ));
             }
         }

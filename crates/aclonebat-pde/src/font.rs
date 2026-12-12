@@ -4,9 +4,9 @@
 //! `/Encoding` + `/Differences`), Unicode -> code encoding (the reverse of
 //! the same maps) and glyph advance widths (`/Widths` or CID `/W`).
 
-use std::cell::OnceCell;
+use std::sync::OnceLock;
 use std::collections::{BTreeMap, HashMap};
-use std::rc::Rc;
+use std::sync::Arc;
 
 use lopdf::content::Content;
 use lopdf::{Dictionary, Document, Encoding, Object, ObjectId};
@@ -45,7 +45,7 @@ pub(crate) struct FontInfo {
     widths: Widths,
     /// Glyph-space -> text-space factor (0.001, or FontMatrix[0] for Type3).
     width_scale: f32,
-    reverse: OnceCell<HashMap<char, u32>>,
+    reverse: OnceLock<HashMap<char, u32>>,
 }
 
 impl FontInfo {
@@ -59,7 +59,7 @@ impl FontInfo {
             to_unicode: BTreeMap::new(),
             widths: Widths::Unknown,
             width_scale: 0.001,
-            reverse: OnceCell::new(),
+            reverse: OnceLock::new(),
         }
     }
 
@@ -108,7 +108,7 @@ impl FontInfo {
             to_unicode,
             widths,
             width_scale,
-            reverse: OnceCell::new(),
+            reverse: OnceLock::new(),
         }
     }
 
@@ -253,18 +253,27 @@ pub(crate) fn kern_advance(kern: f32, font_size: f32, h_scale: f32) -> f32 {
     -kern / 1000.0 * font_size * h_scale
 }
 
+/// Parsed indirect font resources for one document. Object IDs are local
+/// to that document. Discard the cache if font resources are rewritten.
+#[derive(Debug, Default)]
+pub struct FontCache(HashMap<ObjectId, Arc<FontInfo>>);
+
 /// Resolves font resource names to cached [`FontInfo`]s while interpreting a
 /// page or rewriting its content stream.
 pub(crate) struct FontResolver<'a> {
     doc: &'a Document,
-    cache: HashMap<ObjectId, Rc<FontInfo>>,
+    cache: &'a mut FontCache,
+    // Direct dictionaries have no object ID. Their addresses are stable
+    // only during this resolver's immutable borrow of the document.
+    direct: HashMap<*const Dictionary, Arc<FontInfo>>,
 }
 
 impl<'a> FontResolver<'a> {
-    pub(crate) fn new(doc: &'a Document) -> Self {
+    pub(crate) fn new(doc: &'a Document, cache: &'a mut FontCache) -> Self {
         Self {
             doc,
-            cache: HashMap::new(),
+            cache,
+            direct: HashMap::new(),
         }
     }
 
@@ -274,22 +283,24 @@ impl<'a> FontResolver<'a> {
         &mut self,
         resources: Option<&'a Dictionary>,
         name: &[u8],
-    ) -> Option<Rc<FontInfo>> {
+    ) -> Option<Arc<FontInfo>> {
         let font_entries = resources?.get(b"Font").ok()?;
         let fonts = deref(self.doc, font_entries).as_dict().ok()?;
         let entry = fonts.get(name).ok()?;
-        let name_str = String::from_utf8_lossy(name).into_owned();
         if let Object::Reference(id) = entry {
-            if let Some(font) = self.cache.get(id) {
-                return Some(font.clone());
+            if let Some(font) = self.cache.0.get(id) {
+                return Some(Arc::clone(font));
             }
             let dict = self.doc.get_dictionary(*id).ok()?;
-            let font = Rc::new(FontInfo::load(self.doc, &name_str, dict));
-            self.cache.insert(*id, font.clone());
+            let font = Arc::new(FontInfo::load(self.doc, &String::from_utf8_lossy(name), dict));
+            self.cache.0.insert(*id, Arc::clone(&font));
             return Some(font);
         }
         let dict = entry.as_dict().ok()?;
-        Some(Rc::new(FontInfo::load(self.doc, &name_str, dict)))
+        let font = self.direct.entry(std::ptr::from_ref(dict)).or_insert_with(|| {
+            Arc::new(FontInfo::load(self.doc, &String::from_utf8_lossy(name), dict))
+        });
+        Some(Arc::clone(font))
     }
 }
 

@@ -666,11 +666,11 @@ fn group_lines_into_blocks(lines: Vec<Line>, rules: &Rules) -> Vec<NodeGroup> {
 
     for line in lines {
         let (kind, text) = if line.font_size >= HEADING_MIN_FONT_SIZE {
-            (NodeKind::Heading, line.text.clone())
+            (NodeKind::Heading, line.text)
         } else if let Some(stripped) = strip_list_marker(&line.text) {
             (NodeKind::ListItem, stripped)
         } else {
-            (NodeKind::Paragraph, line.text.clone())
+            (NodeKind::Paragraph, line.text)
         };
 
         let zone_idx = line.zone.index();
@@ -709,7 +709,7 @@ fn group_lines_into_blocks(lines: Vec<Line>, rules: &Rules) -> Vec<NodeGroup> {
                 block
                     .node
                     .source_op_indices
-                    .extend(line.source_op_indices.iter().copied());
+                    .extend(line.source_op_indices);
                 block.last_line = line.bbox;
                 block.last_font_size = line.font_size;
             }
@@ -728,7 +728,7 @@ fn group_lines_into_blocks(lines: Vec<Line>, rules: &Rules) -> Vec<NodeGroup> {
                         font_name: line.font_name.to_string(),
                         font_size: line.font_size,
                     }),
-                    source_op_indices: line.source_op_indices.clone(),
+                    source_op_indices: line.source_op_indices,
                 },
                 last_line: line.bbox,
                 last_font_size: line.font_size,

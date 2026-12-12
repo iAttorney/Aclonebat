@@ -46,14 +46,10 @@ const el = {
   emptyState: document.getElementById("emptyState"),
   pageWrap: document.getElementById("pageWrap"),
   pageImage: document.getElementById("pageImage"),
-  overlayLayer: document.getElementById("overlayLayer"),
+  overlayCanvas: document.getElementById("overlayCanvas"),
   editPanel: document.getElementById("editPanel"),
   editCloseBtn: document.getElementById("editCloseBtn"),
-  editNodeKind: document.getElementById("editNodeKind"),
   editNodeId: document.getElementById("editNodeId"),
-  editFontStyle: document.getElementById("editFontStyle"),
-  editBbox: document.getElementById("editBbox"),
-  editNote: document.getElementById("editNote"),
   editTextarea: document.getElementById("editTextarea"),
   editReport: document.getElementById("editReport"),
   dryRunBtn: document.getElementById("dryRunBtn"),
@@ -111,7 +107,7 @@ const state = {
   domRevision: 0,
   nodeById: new Map(),
   selectedId: null,
-  xray: true,
+  xray: false,
   moveMode: false,
   // Committed zoom: the page wrapper width is BASE_PAGE_WIDTH * zoom.
   zoom: 1,
@@ -146,9 +142,8 @@ let paletteItems = [];
 let dragState = null;
 // Active zoom gesture (CSS transform preview), committed after an idle delay.
 let zoomGesture = null;
-// Timestamp of the last finished box drag, used to swallow the click that
-// follows a pointerup so dragging never opens the inline text editor.
-let moveJustFinishedAt = 0;
+// A drag can emit one click on release. A new press always starts fresh.
+let suppressDragClick = false;
 
 // Rendered element lookup, rebuilt with the overlays / tree.
 const overlayById = new Map();
@@ -321,7 +316,7 @@ function displayDeltaToPdf(geo, du, dv) {
   return { dx: fu * geo.width, dy: -fv * geo.height };
 }
 
-function bboxToCssPercent(bbox, geo) {
+function displayBox(bbox, geo) {
   const bb = normalizeRect(bbox);
   const a = pdfPointToDisplay(geo, bb.x0, bb.y0);
   const b = pdfPointToDisplay(geo, bb.x1, bb.y1);
@@ -330,10 +325,7 @@ function bboxToCssPercent(bbox, geo) {
   const top = clamp01(Math.min(a.v, b.v));
   const bottom = clamp01(Math.max(a.v, b.v));
   return {
-    left: toPercent(left),
-    top: toPercent(top),
-    width: toPercent(right - left),
-    height: toPercent(bottom - top),
+    left, top, width: right - left, height: bottom - top,
   };
 }
 
@@ -344,19 +336,6 @@ function clamp01(value) {
 
 function toPercent(fraction) {
   return `${(fraction * 100).toFixed(3)}%`;
-}
-
-function bboxArea(node) {
-  const bb = normalizeRect(node?.bbox);
-  return Math.max(0, bb.x1 - bb.x0) * Math.max(0, bb.y1 - bb.y0);
-}
-
-// Smaller boxes get a higher stacking order, so nested elements stay
-// clickable above the larger containers they sit inside.
-function boxZIndex(area, maxArea) {
-  if (!(maxArea > 0)) return 100;
-  const ratio = Math.min(1, Math.max(0, area / maxArea));
-  return 1 + Math.round((1 - ratio) * 99);
 }
 
 function roundTo(value, digits) {
@@ -400,7 +379,7 @@ function isReadOnlyNode(node) {
 function nodeCapabilities(node) {
   const kind = nodeKind(node);
   const readOnly = isReadOnlyNode(node);
-  const noTextKind = kind === "table" || kind === "graphic" || kind === "image";
+  const noTextKind = !["paragraph", "heading", "list_item", "table_cell"].includes(kind);
   let note = "";
   if (readOnly) {
     note = "Read-only: this content comes from a Form XObject, so it cannot be edited or moved yet.";
@@ -526,7 +505,7 @@ async function loadDocument(path) {
     if (demoMode) {
       setStatus("Demo document loaded. Outside Tauri, PDF commands use synthetic data.", "info");
     } else {
-      setStatus(`Opened ${path}. Click a highlighted block to edit it.`, "success");
+      setStatus(`Opened ${path}. Click text to edit it.`, "success");
     }
   } catch (error) {
     // Keep any previously opened document: a failed open does not replace
@@ -636,6 +615,7 @@ function updatePageSize() {
   // The layout width is about to change, so fold any in-flight scale() preview
   // into the committed zoom instead of stacking transforms on a new base width.
   if (zoomGesture) {
+    updateZoomLabel(zoomGesture.target);
     window.clearTimeout(zoomGesture.timer);
     state.zoom = zoomGesture.target;
     zoomGesture = null;
@@ -680,77 +660,181 @@ function resyncHighlights() {
 // X-Ray overlay and selection
 // ---------------------------------------------------------------------------
 
+const canvas = el.overlayCanvas;
+const overlayContext = canvas.getContext("2d");
+const background = new OffscreenCanvas(1, 1);
+const colors = {
+  heading: "#f5a524", paragraph: "#5b8cff", list_item: "#5cc78f",
+  image: "#b18cff", table: "#8f9bb3", table_cell: "#8f9bb3", graphic: "#4fc4cf",
+};
+let hitBoxes = [];
+let hovered = null;
+let overlayWidth = 1;
+let overlayHeight = 1;
+// Restore only the pixels touched by the last hover, selection and drag.
+const dirtyRects = [];
+
 function buildOverlays() {
+  cancelBoxDrag();
+  setHover(null);
   overlayById.clear();
-  const fragment = document.createDocumentFragment();
   const geo = pageGeometry(state.dom);
-  const nodes = getNodes();
-  const maxArea = nodes.reduce((max, node) => Math.max(max, bboxArea(node)), 0);
-
-  for (const node of nodes) {
-    const kind = nodeKind(node);
-    const box = bboxToCssPercent(node.bbox, geo);
-
-    const overlay = document.createElement("button");
-    overlay.type = "button";
-    // The inspector tree is the keyboard path; hundreds of overlay tab stops are not.
-    overlay.tabIndex = -1;
-    overlay.className = "overlay-node";
-    if (isReadOnlyNode(node)) overlay.classList.add("overlay-node--readonly");
-    overlay.dataset.kind = kind;
-    overlay.dataset.nodeId = node.id;
-    overlay.setAttribute("aria-label", `Select node ${node.id}, ${kind}`);
-    overlay.title = `${node.id} (${kind})`;
-    overlay.style.left = box.left;
-    overlay.style.top = box.top;
-    overlay.style.width = box.width;
-    overlay.style.height = box.height;
-    overlay.style.setProperty("--box-z", String(boxZIndex(bboxArea(node), maxArea)));
-
-    if (kind === "table") {
-      // The table body is click-through so cells stay selectable; only these
-      // thin edges hit-test outside Move mode.
-      for (const side of ["top", "right", "bottom", "left"]) {
-        const edge = document.createElement("span");
-        edge.className = `overlay-edge overlay-edge--${side}`;
-        overlay.append(edge);
-      }
-    }
-
-    const label = document.createElement("span");
-    label.className = "overlay-node-label";
-    label.textContent = node.id;
-    overlay.append(label);
-
-    fragment.append(overlay);
-    overlayById.set(node.id, overlay);
+  for (const node of getNodes()) {
+    const box = displayBox(node.bbox, geo);
+    if (!box.width || !box.height) continue;
+    overlayById.set(node.id, {
+      ...box, node, kind: nodeKind(node), area: box.width * box.height,
+    });
   }
-
-  el.overlayLayer.replaceChildren(fragment);
-  el.overlayLayer.hidden = !state.xray || !state.dom;
+  hitBoxes = Array.from(overlayById.values()).sort((a, b) => a.area - b.area);
 }
 
-function overlayFromEvent(event) {
-  const target = event.target;
-  return target instanceof Element ? target.closest(".overlay-node") : null;
+// Cache the dense layer once per geometry, mode or search change.
+function paintBackground() {
+  const geo = pageGeometry(state.dom);
+  overlayWidth = Math.round(BASE_PAGE_WIDTH * state.zoom);
+  overlayHeight = overlayWidth * geo.displayHeight / geo.displayWidth;
+  const ratio = Math.min(devicePixelRatio, Math.sqrt(MAX_RENDER_PIXELS / (overlayWidth * overlayHeight)),
+    16384 / Math.max(overlayWidth, overlayHeight));
+  const width = Math.max(1, Math.round(overlayWidth * ratio));
+  const height = Math.max(1, Math.round(overlayHeight * ratio));
+  if (canvas.width !== width || canvas.height !== height) {
+    canvas.width = background.width = width;
+    canvas.height = background.height = height;
+  }
+  const ctx = background.getContext("2d");
+  ctx.setTransform(width / overlayWidth, 0, 0, height / overlayHeight, 0, 0);
+  ctx.clearRect(0, 0, overlayWidth, overlayHeight);
+  if (state.xray || state.moveMode) {
+    for (let i = hitBoxes.length - 1; i >= 0; i--) {
+      const box = hitBoxes[i];
+      if (box.kind === "graphic" && !state.moveMode) continue;
+      const color = colors[box.kind] ?? colors.paragraph;
+      ctx.globalAlpha = box.kind === "graphic" ? 0.35 : 1;
+      drawBox(ctx, box, color, box.kind === "graphic" ? "09" : "18", 1);
+    }
+  }
+  ctx.globalAlpha = 1;
+  for (const id of renderedSearch.ids) {
+    drawBox(ctx, overlayById.get(id), "#e5ac00", "52", 1);
+  }
+  drawBox(ctx, overlayById.get(renderedSearch.activeId), "#e36c00", "59", 2);
+  dirtyRects.length = 0;
+  dirtyRects.push([0, 0, width, height]);
+  paintOverlay();
+}
+
+function markDirty(x, y, width, height) {
+  const sx = canvas.width / overlayWidth;
+  const sy = canvas.height / overlayHeight;
+  const left = Math.floor(x * sx) - 3;
+  const top = Math.floor(y * sy) - 3;
+  dirtyRects.push([left, top, Math.ceil((x + width) * sx) - left + 3,
+    Math.ceil((y + height) * sy) - top + 3]);
+}
+
+function drawBox(ctx, box, color, alpha, stroke, dx = 0, dy = 0) {
+  if (!box) return;
+  const x = box.left * overlayWidth + dx;
+  const y = box.top * overlayHeight + dy;
+  const w = box.width * overlayWidth;
+  const h = box.height * overlayHeight;
+  if (ctx === overlayContext) markDirty(x - stroke, y - stroke, w + 2 * stroke, h + 2 * stroke);
+  ctx.fillStyle = color + alpha;
+  ctx.strokeStyle = color;
+  ctx.lineWidth = stroke;
+  if (isReadOnlyNode(box.node)) ctx.setLineDash([4, 3]);
+  ctx.fillRect(x, y, w, h);
+  ctx.strokeRect(x, y, w, h);
+  ctx.setLineDash([]);
+}
+
+function paintOverlay() {
+  const ctx = overlayContext;
+  ctx.resetTransform();
+  for (const rect of dirtyRects) {
+    ctx.clearRect(...rect);
+    ctx.drawImage(background, ...rect, ...rect);
+  }
+  dirtyRects.length = 0;
+  ctx.scale(canvas.width / overlayWidth, canvas.height / overlayHeight);
+  const selected = overlayById.get(state.selectedId);
+  drawBox(ctx, selected, "#245add", "20", 2);
+  if (dragState) {
+    drawBox(ctx, overlayById.get(dragState.nodeId), "#225aea", "48", 2, dragState.dx, dragState.dy);
+  } else if (hovered) {
+    drawBox(ctx, hovered, "#608cda", "0c", 1);
+  }
+  const label = hovered ?? selected;
+  if (label && (state.xray || state.moveMode) && !dragState) {
+    const x = label.left * overlayWidth;
+    const y = Math.max(14, label.top * overlayHeight);
+    ctx.font = "11px monospace";
+    ctx.fillStyle = "#20283b";
+    const width = ctx.measureText(label.node.id).width + 6;
+    markDirty(x, y - 14, width, 14);
+    ctx.fillRect(x, y - 14, width, 14);
+    ctx.fillStyle = "white";
+    ctx.fillText(label.node.id, x + 3, y - 3);
+  }
+}
+
+function hitTest(event) {
+  const x = event.offsetX / overlayWidth;
+  const y = event.offsetY / overlayHeight;
+  for (const box of hitBoxes) {
+    const u = x - box.left;
+    const v = y - box.top;
+    if (u < 0 || v < 0 || u > box.width || v > box.height) continue;
+    if (!state.moveMode && box.kind === "graphic") continue;
+    if (!state.moveMode && box.kind === "table" &&
+        Math.min(u, box.width - u) * overlayWidth > 3 &&
+        Math.min(v, box.height - v) * overlayHeight > 3) continue;
+    return box;
+  }
+  return null;
+}
+
+function setHover(box) {
+  if (hovered === box) return;
+  hovered = box;
+  const caps = nodeCapabilities(box?.node);
+  canvas.style.cursor = !box ? "" : state.moveMode && caps.canMove ? "grab"
+    : caps.canEditText ? "text" : "pointer";
+  paintOverlay();
 }
 
 function onOverlayClick(event) {
-  const overlay = overlayFromEvent(event);
-  if (!overlay) return;
-  if (Date.now() - moveJustFinishedAt < 300) return;
-  selectNode(overlay.dataset.nodeId);
+  if (suppressDragClick) {
+    suppressDragClick = false;
+    return;
+  }
+  const box = hitTest(event);
+  if (box) selectNode(box.node.id);
+  else clearSelection();
 }
 
 function onOverlayPointerDown(event) {
-  const overlay = overlayFromEvent(event);
-  if (overlay) startBoxDrag(event, overlay);
+  suppressDragClick = false;
+  const box = hitTest(event);
+  if (box && state.moveMode) startBoxDrag(event, box.node);
+}
+
+function revealBox(id) {
+  const box = overlayById.get(id);
+  if (!box) return;
+  const stage = el.stageScroll;
+  const view = stage.getBoundingClientRect();
+  const page = canvas.getBoundingClientRect();
+  stage.scrollBy(page.left - view.left + (box.left + box.width / 2) * page.width - view.width / 2,
+    page.top - view.top + (box.top + box.height / 2) * page.height - view.height / 2);
 }
 
 function setXray(enabled, options = {}) {
   state.xray = enabled;
   el.xrayBtn.setAttribute("aria-pressed", String(enabled));
-  el.overlayLayer.hidden = !enabled || !state.dom;
+  document.getElementById("editMode").textContent = enabled ? "X-Ray" : "Direct Edit";
+  paintBackground();
   if (options.announce !== false) {
     setStatus(enabled ? "X-Ray overlay on. Press X to toggle it." : "X-Ray overlay off. Press X to turn it back on.");
   }
@@ -760,46 +844,77 @@ function toggleXray() {
   setXray(!state.xray);
 }
 
-function setNodeClass(id, overlayClass, rowClass, on) {
-  overlayById.get(id)?.classList.toggle(overlayClass, on);
-  if (rowClass) treeRowById.get(id)?.classList.toggle(rowClass, on);
-}
-
 function syncSelection() {
   if (renderedSelectionId === state.selectedId) return;
-  if (renderedSelectionId) {
-    setNodeClass(renderedSelectionId, "overlay-node--selected", "tree-row--selected", false);
-  }
-  if (state.selectedId) {
-    setNodeClass(state.selectedId, "overlay-node--selected", "tree-row--selected", true);
-  }
+  treeRowById.get(renderedSelectionId)?.classList.remove("tree-row--selected");
+  treeRowById.get(state.selectedId)?.classList.add("tree-row--selected");
   renderedSelectionId = state.selectedId;
+  paintOverlay();
 }
 
 function selectNode(id, options = {}) {
   const node = findNode(id);
   if (!node) return;
+  if (options.scrollOverlay) revealBox(id);
+  const box = overlayById.get(id);
+  const caps = nodeCapabilities(node);
+  const edit = box && caps.canEditText && !state.moveMode;
+  if (edit) positionEditor(box);
   state.selectedId = id;
   syncSelection();
-
   const tableId = tableIdForCell(id);
   if (tableId && collapsedTables.has(tableId)) setTableExpanded(tableId, true);
-
-  populateEditPanel(node, options.keepReport === true);
-
-  if (options.scrollOverlay === true) {
-    overlayById.get(id)?.scrollIntoView({ block: "nearest", inline: "nearest" });
+  el.editPanel.hidden = el.editTextarea.hidden = !edit;
+  if (!edit) {
+    setStatus(caps.note || id);
+    return;
   }
-  if (options.focusEditor === true) {
-    el.editTextarea.focus();
-    el.editTextarea.select();
-  }
+  el.editNodeId.textContent = id + " · " + fontStyleLabel(node);
+  el.editNodeId.title = el.editNodeId.textContent;
+  el.editReport.hidden = true;
+  el.editTextarea.value = node.text;
+  updateEditActionButtons();
+  el.editTextarea.focus({ preventScroll: true });
+  el.editTextarea.select();
+}
+
+function positionEditor(box = overlayById.get(state.selectedId)) {
+  if (!box) return;
+  const page = canvas.getBoundingClientRect();
+  const view = el.stageScroll.getBoundingClientRect();
+  const left = page.left - view.left + box.left * page.width;
+  const top = page.top - view.top + box.top * page.height;
+  const bottom = top + box.height * page.height;
+  const above = top > 60 && top > view.height - bottom;
+  const style = el.editPanel.style;
+  style.visibility = bottom < 0 || top > view.height || zoomGesture ? "hidden" : "";
+  style.maxHeight = Math.max(56, above ? top - 8 : view.height - bottom - 8) + "px";
+  style.left = Math.max(0, Math.min(left, view.width - 385)) + "px";
+  style.top = above ? "auto" : Math.max(0, Math.min(view.height - 56, bottom + 6)) + "px";
+  style.bottom = above ? Math.max(0, view.height - top + 6) + "px" : "auto";
+  const size = box.node.style?.font_size ?? box.node.style?.fontSize;
+  const geo = pageGeometry(state.dom);
+  const scale = overlayWidth / geo.displayWidth;
+  const sideways = geo.rotation === 90 || geo.rotation === 270;
+  const width = sideways ? box.height * overlayHeight : box.width * overlayWidth;
+  const height = sideways ? box.width * overlayWidth : box.height * overlayHeight;
+  const font = Math.min(height, size > 0 ? size * scale : height / box.node.text.split("\n").length);
+  Object.assign(el.editTextarea.style, {
+    left: toPercent(box.left + box.width / 2), top: toPercent(box.top + box.height / 2),
+    width: width + "px", height: height + "px",
+    transform: "translate(-50%, -50%) rotate(" + geo.rotation + "deg)",
+    fontSize: font + "px", lineHeight: Math.min(height, font * 1.18) + "px",
+  });
+}
+
+function repositionEditor() {
+  if (!el.editPanel.hidden) positionEditor();
 }
 
 function clearSelection() {
   state.selectedId = null;
   syncSelection();
-  el.editPanel.hidden = true;
+  el.editPanel.hidden = el.editTextarea.hidden = true;
   el.editTextarea.value = "";
   el.editReport.hidden = true;
   el.editReport.replaceChildren();
@@ -814,13 +929,14 @@ function closeEditPanel() {
 // ---------------------------------------------------------------------------
 
 function setMoveMode(active) {
+  clearSelection();
+  setHover(null);
   state.moveMode = active;
+  paintBackground();
   el.moveBtn.setAttribute("aria-pressed", String(active));
   el.pageWrap.classList.toggle("is-move-mode", active);
 
   if (active) {
-    // Dragging needs the overlay boxes to hit-test against.
-    if (!state.xray) setXray(true, { announce: false });
     setStatus(
       state.dom
         ? "Move mode (M): drag any box to reposition it. Tables and graphics are draggable too."
@@ -842,10 +958,8 @@ function toggleMoveMode() {
   setMoveMode(!state.moveMode);
 }
 
-function startBoxDrag(event, overlay) {
+function startBoxDrag(event, node) {
   if (!state.moveMode || !state.dom || event.button !== 0) return;
-  const node = findNode(overlay.dataset.nodeId);
-  if (!node) return;
   event.preventDefault();
 
   const capabilities = nodeCapabilities(node);
@@ -855,13 +969,10 @@ function startBoxDrag(event, overlay) {
     return;
   }
 
-  if (typeof overlay.setPointerCapture === "function") {
-    overlay.setPointerCapture(event.pointerId);
-  }
+  canvas.setPointerCapture(event.pointerId);
   const pageRect = el.pageWrap.getBoundingClientRect();
   dragState = {
     nodeId: node.id,
-    overlay,
     pointerId: event.pointerId,
     startX: event.clientX,
     startY: event.clientY,
@@ -871,8 +982,7 @@ function startBoxDrag(event, overlay) {
     dy: 0,
     moved: false,
   };
-  overlay.classList.add("overlay-node--dragging");
-  el.pageWrap.classList.add("is-dragging");
+  canvas.style.cursor = "grabbing";
 }
 
 function onBoxDragMove(event) {
@@ -886,7 +996,7 @@ function onBoxDragMove(event) {
   }
   if (dragState.moved) {
     // Screen-space preview only; the PDF coordinates are computed on release.
-    dragState.overlay.style.transform = `translate(${dx}px, ${dy}px)`;
+    paintOverlay();
   }
 }
 
@@ -894,33 +1004,26 @@ async function endBoxDrag(event, commit) {
   if (!dragState || event.pointerId !== dragState.pointerId) return;
   const drag = dragState;
   dragState = null;
-  drag.overlay.classList.remove("overlay-node--dragging");
-  el.pageWrap.classList.remove("is-dragging");
-  if (typeof drag.overlay.hasPointerCapture === "function" &&
-      drag.overlay.hasPointerCapture(event.pointerId)) {
-    drag.overlay.releasePointerCapture(event.pointerId);
-  }
+  canvas.style.cursor = "grab";
+  paintOverlay();
+  if (canvas.hasPointerCapture(event.pointerId)) canvas.releasePointerCapture(event.pointerId);
   if (!drag.moved) return;
 
-  moveJustFinishedAt = Date.now();
-  if (!commit) {
-    drag.overlay.style.transform = "";
-    return;
-  }
+  suppressDragClick = true;
+  if (!commit) return;
   await moveNode(drag);
 }
 
 function cancelBoxDrag() {
   if (!dragState) return;
-  dragState.overlay.classList.remove("overlay-node--dragging");
-  dragState.overlay.style.transform = "";
+  if (canvas.hasPointerCapture(dragState.pointerId)) canvas.releasePointerCapture(dragState.pointerId);
   dragState = null;
-  el.pageWrap.classList.remove("is-dragging");
+  canvas.style.cursor = "";
+  paintOverlay();
 }
 
 async function moveNode(drag) {
   if (!state.dom || drag.pageWidthPx <= 0 || drag.pageHeightPx <= 0) {
-    drag.overlay.style.transform = "";
     return;
   }
   // Screen pixels -> PDF user-space points, undoing view box and rotation.
@@ -943,7 +1046,6 @@ async function moveNode(drag) {
     clearSearch();
     if (await reloadDom(page)) {
       renderDomViews();
-      if (state.selectedId) selectNode(state.selectedId, { keepReport: true });
     }
     refreshUndoDepth();
     const renderResult = page === state.page ? await renderCurrentPage() : "stale";
@@ -957,8 +1059,6 @@ async function moveNode(drag) {
     );
     showToast(`${moved}. Save to write the PDF file.`, "success");
   } catch (error) {
-    // Drop the optimistic transform so the box matches the stored DOM again.
-    drag.overlay.style.transform = "";
     showError(error, "Move failed");
   } finally {
     endLoading();
@@ -975,45 +1075,20 @@ function updateEditActionButtons() {
   el.applyBtn.disabled = !canEditText || state.editInFlight;
 }
 
-function populateEditPanel(node, keepReport) {
-  const kind = nodeKind(node);
-  const capabilities = nodeCapabilities(node);
-
-  el.editNodeKind.textContent = kind.replace("_", " ");
-  el.editNodeKind.dataset.kind = kind;
-  el.editNodeId.textContent = node.id;
-  el.editFontStyle.textContent = fontStyleLabel(node);
-  el.editBbox.textContent = formatRect(node.bbox);
-  el.editNote.textContent = capabilities.note;
-  el.editNote.hidden = !capabilities.note;
-
-  el.editTextarea.value = String(node.text ?? "");
-  // readOnly (not disabled) so read-only text can still be selected and copied.
-  el.editTextarea.readOnly = !capabilities.canEditText;
-  el.editTextarea.placeholder = capabilities.canEditText
-    ? "Replacement text for this node"
-    : "This node has no editable text.";
-  updateEditActionButtons();
-
-  if (!keepReport) {
-    el.editReport.hidden = true;
-    el.editReport.replaceChildren();
-  }
-  el.editPanel.hidden = false;
-}
-
 async function runEdit(dryRun) {
   const node = findNode(state.selectedId);
   if (!node || !nodeCapabilities(node).canEditText || state.editInFlight) return;
 
   const page = state.page;
+  const revision = state.domRevision;
   const nodeId = node.id;
   const ops = [
     {
       op: "replace_text",
       node_id: nodeId,
       text: el.editTextarea.value,
-      overflow: "auto",
+      // Auto expands the box, masking overflow against the original bounds.
+      overflow: dryRun ? "warn" : "auto",
     },
   ];
 
@@ -1028,7 +1103,9 @@ async function runEdit(dryRun) {
     const applied = Number(report?.applied ?? ops.length);
 
     if (dryRun) {
-      showEditReport(report, true);
+      if (revision !== state.domRevision || page !== state.page || nodeId !== state.selectedId ||
+          ops[0].text !== el.editTextarea.value) return;
+      showDryRunReport(report);
       setStatus(
         warnings.length > 0
           ? `Dry-run finished with ${warnings.length} warning(s). Nothing was changed.`
@@ -1041,9 +1118,8 @@ async function runEdit(dryRun) {
     // Search hits may no longer match the edited text, so clear them.
     clearSearch();
     if (await reloadDom(page)) {
+      if (state.selectedId === nodeId) clearSelection();
       renderDomViews();
-      selectNode(nodeId, { keepReport: true });
-      showEditReport(report, false);
     }
     refreshUndoDepth();
     const renderResult = page === state.page ? await renderCurrentPage() : "stale";
@@ -1053,7 +1129,11 @@ async function runEdit(dryRun) {
         : `Applied ${applied} edit(s) to ${nodeId}. Save to write the PDF file.`,
       renderResult === "failed" ? "error" : "success"
     );
-    showToast(`Applied to ${nodeId}. Save to write the PDF file.`, "success");
+    if (warnings.length) {
+      showToast(warnings.map((warning) => warning.message).join(" "), "error");
+    } else {
+      showToast(`Applied to ${nodeId}. Save to write the PDF file.`, "success");
+    }
   } catch (error) {
     showError(error, dryRun ? "Dry-run failed" : "Apply failed");
   } finally {
@@ -1062,15 +1142,13 @@ async function runEdit(dryRun) {
   }
 }
 
-function showEditReport(report, dryRun) {
+function showDryRunReport(report) {
   const warnings = Array.isArray(report?.warnings) ? report.warnings : [];
   const applied = Number(report?.applied ?? 0);
   el.editReport.replaceChildren();
 
   const title = document.createElement("strong");
-  title.textContent = dryRun
-    ? `Dry-run report: ${applied} op(s) checked, nothing was changed.`
-    : `Applied report: ${applied} op(s) updated in this session.`;
+  title.textContent = `Dry run checked ${applied} operation(s). Nothing changed.`;
   el.editReport.append(title);
 
   if (warnings.length > 0) {
@@ -1203,21 +1281,11 @@ function syncSearchHighlights() {
   const hit = currentSearchHit();
   const activeId = hit && hit.page_number === state.page ? hit.node_id : null;
 
-  if (renderedSearch.ids !== ids) {
-    for (const id of renderedSearch.ids) {
-      if (!ids.has(id)) setNodeClass(id, "overlay-node--search-match", "tree-row--search-match", false);
-    }
-    for (const id of ids) {
-      if (!renderedSearch.ids.has(id)) setNodeClass(id, "overlay-node--search-match", "tree-row--search-match", true);
-    }
-  }
-  if (renderedSearch.activeId !== activeId) {
-    if (renderedSearch.activeId) {
-      setNodeClass(renderedSearch.activeId, "overlay-node--search-active", null, false);
-    }
-    if (activeId) setNodeClass(activeId, "overlay-node--search-active", null, true);
-  }
   renderedSearch = { ids, activeId };
+  for (const [id, row] of treeRowById) {
+    row.classList.toggle("tree-row--search-match", ids.has(id));
+  }
+  paintBackground();
 }
 
 function updateSearchControls() {
@@ -1247,7 +1315,7 @@ function clearSearch(options = {}) {
   if (options.clearInput) {
     el.searchInput.value = "";
   }
-  syncSearchHighlights();
+  if (renderedSearch.ids.size) syncSearchHighlights();
   updateSearchControls();
 }
 
@@ -1268,8 +1336,11 @@ async function jumpToSearchHit(index) {
   }
 
   if (currentSearchHit() === hit) {
-    overlayById.get(hit.node_id)?.scrollIntoView({ block: "nearest", inline: "nearest" });
-    treeRowById.get(hit.node_id)?.scrollIntoView({ block: "nearest" });
+    revealBox(hit.node_id);
+    const parent = tableIdForCell(hit.node_id);
+    if (parent && collapsedTables.has(parent)) setTableExpanded(parent, true);
+    const index = treeIndex.get(hit.node_id);
+    if (index !== undefined) el.treeView.scrollTop = index * ROW_HEIGHT;
   }
   updateSearchControls();
 }
@@ -1385,7 +1456,15 @@ function buildInspector() {
 }
 
 // One pass over the nodes: bucket by kind, attach table cells to their table.
+const ROW_HEIGHT = 60;
+const treeIndex = new Map();
+let treeRows = [];
+let firstRow = -1;
+
 function buildTreeView() {
+  firstRow = -1;
+  treeRows = [];
+  treeIndex.clear();
   treeRowById.clear();
 
   if (!state.dom) {
@@ -1419,43 +1498,60 @@ function buildTreeView() {
     }
   }
 
-  const fragment = document.createDocumentFragment();
-  for (const group of TREE_GROUPS) {
-    const groupNodes = buckets.get(group.kind);
-    if (groupNodes.length > 0) {
-      fragment.append(buildTreeGroup(group.title, groupNodes, cellsByTable));
+  buckets.set("other", otherNodes);
+  for (const group of [...TREE_GROUPS, { kind: "other", title: "Other" }]) {
+    const members = buckets.get(group.kind);
+    if (!members.length) continue;
+    treeRows.push({ title: group.title + " (" + members.length + ")" });
+    for (const node of members) {
+      const cells = cellsByTable.get(node.id);
+      treeIndex.set(node.id, treeRows.length);
+      treeRows.push({ node, cells });
+      if (cells && !collapsedTables.has(node.id)) {
+        for (const cell of cells) {
+          treeIndex.set(cell.id, treeRows.length);
+          treeRows.push({ node: cell });
+        }
+      }
     }
   }
-  if (otherNodes.length > 0) {
-    fragment.append(buildTreeGroup("Other", otherNodes, cellsByTable));
-  }
-  el.treeView.replaceChildren(fragment);
+  renderTreeWindow();
 }
 
-function buildTreeGroup(title, nodes, cellsByTable) {
-  const group = document.createElement("section");
-  group.className = "tree-group";
-
-  const heading = document.createElement("h3");
-  heading.className = "tree-group-title";
-  heading.textContent = `${title} (${nodes.length})`;
-  group.append(heading);
-
-  for (const node of nodes) {
-    if (nodeKind(node) === "table") {
-      group.append(buildTableTree(node, cellsByTable.get(node.id) ?? []));
+function renderTreeWindow() {
+  if (!treeRows.length) return;
+  const view = el.treeView;
+  const count = Math.max(32, Math.ceil(view.clientHeight / ROW_HEIGHT) + 12);
+  const start = Math.max(0, Math.min(Math.floor(view.scrollTop / ROW_HEIGHT) - 6, treeRows.length - count));
+  if (firstRow === start) return;
+  firstRow = start;
+  view.style.setProperty("--row-height", ROW_HEIGHT + "px");
+  treeRowById.clear();
+  const fragment = document.createDocumentFragment();
+  const before = document.createElement("div");
+  before.style.height = start * ROW_HEIGHT + "px";
+  fragment.append(before);
+  const end = Math.min(treeRows.length, start + count);
+  for (const { node, title, cells } of treeRows.slice(start, end)) {
+    let item;
+    if (title) {
+      item = document.createElement("h3");
+      item.className = "tree-group-title";
+      item.textContent = title;
     } else {
-      group.append(buildTreeRow(node));
+      item = cells ? buildTableTree(node, cells) : buildTreeRow(node);
     }
+
+    fragment.append(item);
   }
-  return group;
+  const after = document.createElement("div");
+  after.style.height = (treeRows.length - end) * ROW_HEIGHT + "px";
+  fragment.append(after);
+  view.replaceChildren(fragment);
 }
 
 function buildTableTree(table, cells) {
   const expanded = !collapsedTables.has(table.id);
-  const wrap = document.createElement("div");
-  wrap.className = "tree-table";
-
   const head = document.createElement("div");
   head.className = "tree-table-head";
 
@@ -1470,16 +1566,7 @@ function buildTableTree(table, cells) {
   const row = buildTreeRow(table, `${cells.length} cell(s)`);
   head.append(toggle, row);
 
-  const children = document.createElement("div");
-  children.className = "tree-children";
-  children.setAttribute("role", "group");
-  children.hidden = !expanded;
-  for (const cell of cells) {
-    children.append(buildTreeRow(cell));
-  }
-
-  wrap.append(head, children);
-  return wrap;
+  return head;
 }
 
 function buildTreeRow(node, previewOverride) {
@@ -1487,6 +1574,8 @@ function buildTreeRow(node, previewOverride) {
   const row = document.createElement("button");
   row.type = "button";
   row.className = "tree-row";
+  row.classList.toggle("tree-row--selected", node.id === state.selectedId);
+  row.classList.toggle("tree-row--search-match", renderedSearch.ids.has(node.id));
   row.dataset.kind = kind;
   row.dataset.nodeId = node.id;
   row.setAttribute("role", "treeitem");
@@ -1526,7 +1615,7 @@ function onTreeClick(event) {
   }
   const row = target.closest(".tree-row");
   if (row) {
-    selectNode(row.dataset.nodeId, { scrollOverlay: true, focusEditor: true });
+    selectNode(row.dataset.nodeId, { scrollOverlay: true });
   }
 }
 
@@ -1536,11 +1625,7 @@ function setTableExpanded(tableId, expanded) {
   } else {
     collapsedTables.add(tableId);
   }
-  const wrap = treeRowById.get(tableId)?.closest(".tree-table");
-  if (!wrap) return;
-  wrap.querySelector(".tree-toggle")?.setAttribute("aria-expanded", String(expanded));
-  const children = wrap.querySelector(".tree-children");
-  if (children) children.hidden = !expanded;
+  buildTreeView();
 }
 
 function treeEmptyMessage(text) {
@@ -1606,9 +1691,9 @@ function stageCenter() {
 // Zoom to `nextZoom`, keeping the client point `anchor` fixed on screen.
 function requestZoom(nextZoom, anchor) {
   const target = clampZoom(nextZoom);
-  updateZoomLabel(target);
 
   if (!state.dom || el.pageWrap.hidden) {
+    updateZoomLabel(target);
     state.zoom = target;
     updatePageSize();
     return;
@@ -1628,6 +1713,7 @@ function requestZoom(nextZoom, anchor) {
     };
     el.pageWrap.style.transformOrigin = `${zoomGesture.originX}px ${zoomGesture.originY}px`;
     el.pageWrap.classList.add("is-zooming");
+    el.editPanel.style.visibility = "hidden";
   }
 
   zoomGesture.target = target;
@@ -1644,6 +1730,7 @@ function commitZoom() {
 
   const scale = gesture.target / state.zoom;
   state.zoom = gesture.target;
+  updateZoomLabel(state.zoom);
   el.pageWrap.style.transform = "";
   el.pageWrap.style.transformOrigin = "";
   el.pageWrap.classList.remove("is-zooming");
@@ -1654,6 +1741,8 @@ function commitZoom() {
   el.stageScroll.scrollLeft += rect.left + gesture.originX * scale - gesture.anchorX;
   el.stageScroll.scrollTop += rect.top + gesture.originY * scale - gesture.anchorY;
 
+  paintBackground();
+  repositionEditor();
   renderCurrentPage();
 }
 
@@ -1667,6 +1756,7 @@ function stepZoom(direction) {
 function onStageWheel(event) {
   if (!event.ctrlKey || !state.info) return;
   event.preventDefault();
+  if (dragState) return;
   let unit = 1;
   if (event.deltaMode === 1) unit = WHEEL_LINE_PX;
   else if (event.deltaMode === 2) unit = el.stageScroll.clientHeight || 800;
@@ -1864,7 +1954,7 @@ function getPaletteActions() {
     },
     {
       id: "toggle-xray",
-      label: "Toggle X-Ray overlay",
+      label: "Toggle Direct Edit / X-Ray overlay",
       hint: "X",
       run: toggleXray,
     },
@@ -2050,6 +2140,11 @@ function isPlainLetterShortcut(event, letter) {
 }
 
 function onGlobalKeyDown(event) {
+  if (event.target === el.editTextarea && (event.ctrlKey || event.metaKey) && event.key === "Enter") {
+    event.preventDefault();
+    runEdit(false);
+    return;
+  }
   if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === "k") {
     event.preventDefault();
     togglePalette();
@@ -2095,7 +2190,7 @@ function onGlobalKeyDown(event) {
     } else if (event.target === el.searchInput) {
       clearSearch({ clearInput: true });
       el.searchInput.blur();
-    } else if (!el.editPanel.hidden && event.target !== el.editTextarea) {
+    } else if (state.selectedId) {
       closeEditPanel();
     }
   }
@@ -2519,12 +2614,24 @@ function wireEvents() {
   el.zoomLabelBtn.addEventListener("click", () => requestZoom(1, null));
   el.stageScroll.addEventListener("wheel", onStageWheel, { passive: false });
 
-  // One delegated listener set for every overlay box.
-  el.overlayLayer.addEventListener("click", onOverlayClick);
-  el.overlayLayer.addEventListener("pointerdown", onOverlayPointerDown);
-  el.overlayLayer.addEventListener("pointermove", onBoxDragMove);
-  el.overlayLayer.addEventListener("pointerup", (event) => endBoxDrag(event, true));
-  el.overlayLayer.addEventListener("pointercancel", (event) => endBoxDrag(event, false));
+  el.treeView.addEventListener("scroll", renderTreeWindow);
+  el.stageScroll.addEventListener("scroll", repositionEditor);
+  new ResizeObserver(repositionEditor).observe(el.stageScroll);
+  window.addEventListener("resize", () => {
+    if (state.dom) paintBackground();
+    firstRow = -1;
+    renderTreeWindow();
+  });
+  el.editTextarea.addEventListener("input", () => { el.editReport.hidden = true; });
+  canvas.addEventListener("pointerleave", () => setHover(null));
+  canvas.addEventListener("click", onOverlayClick);
+  canvas.addEventListener("pointerdown", onOverlayPointerDown);
+  canvas.addEventListener("pointermove", (event) => {
+    if (dragState) onBoxDragMove(event);
+    else setHover(hitTest(event));
+  });
+  canvas.addEventListener("pointerup", (event) => endBoxDrag(event, true));
+  canvas.addEventListener("pointercancel", (event) => endBoxDrag(event, false));
 
   el.xrayBtn.addEventListener("click", toggleXray);
   el.moveBtn.addEventListener("click", toggleMoveMode);

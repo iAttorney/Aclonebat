@@ -9,6 +9,8 @@ mod interp;
 pub mod move_ops;
 pub mod redact;
 
+pub use font::FontCache;
+
 pub use move_ops::{
     PageOpEdits, apply_page_op_edits, move_page_ops, rewrite_page_text_ops,
 };
@@ -119,12 +121,16 @@ pub struct PdePageContent {
 /// Extracts typed PDE elements (text runs, painted paths, images — including
 /// those nested in Form XObjects) from a page's content stream.
 pub fn extract_page_pde(doc: &CosDocument, page_number: u32) -> Result<PdePageContent, PdeError> {
-    analyze_page(doc, page_number)
+    extract_page_with_fonts(doc, page_number, &mut FontCache::default())
 }
 
 /// Interprets one page: geometry from the (inherited) boxes plus every element
 /// painted by the page content stream.
-fn analyze_page(doc: &CosDocument, page_number: u32) -> Result<PdePageContent, PdeError> {
+pub fn extract_page_with_fonts(
+    doc: &CosDocument,
+    page_number: u32,
+    cache: &mut FontCache,
+) -> Result<PdePageContent, PdeError> {
     let page_id = doc.page_id(page_number)?;
     let media_box = rect_from(doc.page_media_box(page_number)?);
     let crop_box = rect_from(doc.page_crop_box(page_number)?);
@@ -134,7 +140,7 @@ fn analyze_page(doc: &CosDocument, page_number: u32) -> Result<PdePageContent, P
     let content = Content::decode(&raw_content)?;
     let resources = page_resources(doc.inner(), page_id);
 
-    let mut interpreter = interp::Interpreter::new(doc.inner());
+    let mut interpreter = interp::Interpreter::new(doc.inner(), cache);
     interpreter.run_page(&content.operations, resources);
     let elements = interpreter.finish();
 
