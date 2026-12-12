@@ -546,6 +546,9 @@ function getTotalPages(info) {
 async function loadCurrentPage() {
   if (!state.info) return false;
   const page = state.page;
+  // Invalidate any render still in flight for the previous page before the DOM
+  // swap, so an older bitmap can never land on the new page.
+  renderRequestSeq += 1;
   const endLoading = beginLoading();
   try {
     if (!(await reloadDom(page))) return false;
@@ -567,13 +570,19 @@ async function loadCurrentPage() {
   }
 }
 
+// Rasterize at exactly the device pixels the page is displayed with, then cap
+// the bitmap size so a huge crop box or a very high zoom cannot exhaust memory.
 function computeRenderDpi() {
   const geo = pageGeometry(state.dom);
   const cssPxPerPt = (BASE_PAGE_WIDTH * state.zoom) / geo.displayWidth;
   const devicePixelRatio = window.devicePixelRatio || 1;
   const pixelCapDpi = 72 * Math.sqrt(MAX_RENDER_PIXELS / (geo.displayWidth * geo.displayHeight));
-  const dpi = Math.min(72 * cssPxPerPt * devicePixelRatio, pixelCapDpi, MAX_RENDER_DPI);
-  return Math.round(Math.max(MIN_RENDER_DPI, dpi));
+  const wanted = 72 * cssPxPerPt * devicePixelRatio;
+  // MIN_RENDER_DPI keeps small pages legible; the pixel budget is a hard cap, so
+  // an oversized page renders below that minimum instead of allocating freely.
+  const dpi = Math.min(Math.max(wanted, MIN_RENDER_DPI), MAX_RENDER_DPI, pixelCapDpi);
+  // Floor, not round: rounding up would push the bitmap past MAX_RENDER_PIXELS.
+  return Math.max(1, Math.floor(dpi));
 }
 
 function toPngBlob(raw) {
@@ -596,7 +605,7 @@ async function renderCurrentPage() {
   const dpi = computeRenderDpi();
   try {
     const blob = toPngBlob(await invokeRenderPagePng(page, dpi));
-    if (token !== renderRequestSeq) return "stale";
+    if (token !== renderRequestSeq || page !== state.page) return "stale";
     const url = URL.createObjectURL(blob);
     const loader = new Image();
     loader.src = url;
@@ -606,7 +615,7 @@ async function renderCurrentPage() {
       URL.revokeObjectURL(url);
       throw new Error("The rendered page image could not be decoded.");
     }
-    if (token !== renderRequestSeq) {
+    if (token !== renderRequestSeq || page !== state.page) {
       URL.revokeObjectURL(url);
       return "stale";
     }
@@ -624,6 +633,16 @@ async function renderCurrentPage() {
 }
 
 function updatePageSize() {
+  // The layout width is about to change, so fold any in-flight scale() preview
+  // into the committed zoom instead of stacking transforms on a new base width.
+  if (zoomGesture) {
+    window.clearTimeout(zoomGesture.timer);
+    state.zoom = zoomGesture.target;
+    zoomGesture = null;
+    el.pageWrap.style.transform = "";
+    el.pageWrap.style.transformOrigin = "";
+    el.pageWrap.classList.remove("is-zooming");
+  }
   const geo = pageGeometry(state.dom);
   el.pageWrap.style.aspectRatio = `${geo.displayWidth} / ${geo.displayHeight}`;
   el.pageWrap.style.width = `${Math.round(BASE_PAGE_WIDTH * state.zoom)}px`;
