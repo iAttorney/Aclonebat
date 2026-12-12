@@ -12,3 +12,6 @@ aclonebat-pde.workspace = true
 aclonebat-render.workspace = true
 serde.workspace = true
 thiserror.workspace = true
+
+[dev-dependencies]
+lopdf.workspace = true
