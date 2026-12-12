@@ -72,16 +72,89 @@ impl CosDocument {
     /// Returns the page MediaBox as `[x0, y0, x1, y1]` in PDF points (defaults to US Letter).
     pub fn page_media_box(&self, page_number: u32) -> Result<[f32; 4], CosError> {
         let page_id = self.page_id(page_number)?;
-        if let Ok(page_dict) = self.doc.get_dictionary(page_id)
-            && let Ok(Object::Array(arr)) = page_dict.get(b"MediaBox")
-            && arr.len() == 4
-        {
-            let nums: Vec<f32> = arr.iter().filter_map(obj_as_f32).collect();
-            if nums.len() == 4 {
-                return Ok([nums[0], nums[1], nums[2], nums[3]]);
-            }
+        Ok(self
+            .inherited_rect(page_id, b"MediaBox")
+            .unwrap_or([0.0, 0.0, 612.0, 792.0]))
+    }
+
+    /// Returns the visible page region: the (inherited) `/CropBox` intersected with
+    /// the MediaBox. Defaults to the MediaBox when absent, malformed or disjoint.
+    pub fn page_crop_box(&self, page_number: u32) -> Result<[f32; 4], CosError> {
+        let media = self.page_media_box(page_number)?;
+        let page_id = self.page_id(page_number)?;
+        let Some(crop) = self.inherited_rect(page_id, b"CropBox") else {
+            return Ok(media);
+        };
+        let clipped = [
+            crop[0].max(media[0]),
+            crop[1].max(media[1]),
+            crop[2].min(media[2]),
+            crop[3].min(media[3]),
+        ];
+        if clipped[0] < clipped[2] && clipped[1] < clipped[3] {
+            Ok(clipped)
+        } else {
+            Ok(media)
         }
-        Ok([0.0, 0.0, 612.0, 792.0])
+    }
+
+    /// Returns the (inherited) page `/Rotate` normalised to 0, 90, 180 or 270
+    /// (clockwise). Values that are not multiples of 90 are treated as 0.
+    pub fn page_rotation(&self, page_number: u32) -> Result<u16, CosError> {
+        let page_id = self.page_id(page_number)?;
+        let rotate = self
+            .inherited_attr(page_id, b"Rotate")
+            .and_then(|obj| match obj {
+                Object::Integer(v) => Some(*v),
+                Object::Real(v) => Some(v.round() as i64),
+                _ => None,
+            })
+            .unwrap_or(0);
+        let normalised = rotate.rem_euclid(360);
+        Ok(if normalised % 90 == 0 {
+            normalised as u16
+        } else {
+            0
+        })
+    }
+
+    /// Looks up an inheritable page attribute, walking `/Parent` links (with a
+    /// depth guard against cycles) and dereferencing indirect values.
+    fn inherited_attr(&self, page_id: ObjectId, key: &[u8]) -> Option<&Object> {
+        let mut node_id = page_id;
+        for _ in 0..64 {
+            let dict = self.doc.get_dictionary(node_id).ok()?;
+            if let Ok(value) = dict.get(key) {
+                return self.doc.dereference(value).ok().map(|(_, obj)| obj);
+            }
+            node_id = dict.get(b"Parent").and_then(Object::as_reference).ok()?;
+        }
+        None
+    }
+
+    /// Reads an inheritable 4-number rectangle, normalised to `x0 <= x1`, `y0 <= y1`.
+    fn inherited_rect(&self, page_id: ObjectId, key: &[u8]) -> Option<[f32; 4]> {
+        let Object::Array(arr) = self.inherited_attr(page_id, key)? else {
+            return None;
+        };
+        let nums: Vec<f32> = arr
+            .iter()
+            .filter_map(|obj| {
+                self.doc
+                    .dereference(obj)
+                    .ok()
+                    .and_then(|(_, o)| obj_as_f32(o))
+            })
+            .collect();
+        if arr.len() != 4 || nums.len() != 4 {
+            return None;
+        }
+        Some([
+            nums[0].min(nums[2]),
+            nums[1].min(nums[3]),
+            nums[0].max(nums[2]),
+            nums[1].max(nums[3]),
+        ])
     }
 
     pub fn info(&self) -> DocumentInfo {
@@ -133,4 +206,124 @@ fn obj_as_f32(obj: &Object) -> Option<f32> {
 fn dict_string(dict: &lopdf::Dictionary, key: &[u8]) -> Option<String> {
     let bytes = dict.get(key).ok()?.as_str().ok()?;
     Some(String::from_utf8_lossy(bytes).into_owned())
+}
+
+#[cfg(test)]
+mod tests {
+    use lopdf::{Document, Dictionary, dictionary};
+
+    use super::*;
+
+    /// One-page document whose `/Pages` node carries `pages_attrs` and whose
+    /// page inherits all of them.
+    fn doc_with(pages_attrs: Dictionary) -> CosDocument {
+        let mut doc = Document::with_version("1.5");
+        let pages_id = doc.new_object_id();
+        let page_id = doc.add_object(dictionary! {
+            "Type" => "Page",
+            "Parent" => pages_id,
+        });
+        let mut pages = dictionary! {
+            "Type" => "Pages",
+            "Kids" => vec![page_id.into()],
+            "Count" => 1,
+        };
+        for (key, value) in pages_attrs.iter() {
+            pages.set(key.clone(), value.clone());
+        }
+        doc.set_object(pages_id, pages);
+        let catalog_id = doc.add_object(dictionary! {
+            "Type" => "Catalog",
+            "Pages" => pages_id,
+        });
+        doc.trailer.set("Root", catalog_id);
+
+        let mut bytes = Vec::new();
+        doc.save_to(&mut bytes).expect("document should save");
+        CosDocument::from_bytes(&bytes).expect("document should reload")
+    }
+
+    #[test]
+    fn inherited_boxes_and_rotation_come_from_the_pages_node() {
+        let doc = doc_with(dictionary! {
+            "MediaBox" => vec![0.into(), 0.into(), 600.into(), 800.into()],
+            "CropBox" => vec![10.into(), 10.into(), 590.into(), 790.into()],
+            "Rotate" => 90,
+        });
+        assert_eq!(
+            doc.page_media_box(1).expect("page 1 should exist"),
+            [0.0, 0.0, 600.0, 800.0]
+        );
+        assert_eq!(
+            doc.page_crop_box(1).expect("page 1 should exist"),
+            [10.0, 10.0, 590.0, 790.0]
+        );
+        assert_eq!(doc.page_rotation(1).expect("page 1 should exist"), 90);
+    }
+
+    #[test]
+    fn crop_box_is_clipped_to_the_media_box() {
+        let doc = doc_with(dictionary! {
+            "MediaBox" => vec![0.into(), 0.into(), 600.into(), 800.into()],
+            "CropBox" => vec![(-20).into(), (-20).into(), 700.into(), 900.into()],
+        });
+        assert_eq!(
+            doc.page_crop_box(1).expect("page 1 should exist"),
+            [0.0, 0.0, 600.0, 800.0]
+        );
+    }
+
+    #[test]
+    fn malformed_or_disjoint_crop_box_falls_back_to_the_media_box() {
+        let malformed = doc_with(dictionary! {
+            "MediaBox" => vec![0.into(), 0.into(), 600.into(), 800.into()],
+            "CropBox" => vec![10.into(), 10.into(), 590.into()],
+        });
+        assert_eq!(
+            malformed.page_crop_box(1).expect("page 1 should exist"),
+            [0.0, 0.0, 600.0, 800.0]
+        );
+
+        let elsewhere = doc_with(dictionary! {
+            "MediaBox" => vec![0.into(), 0.into(), 600.into(), 800.into()],
+            "CropBox" => vec![700.into(), 900.into(), 800.into(), 1000.into()],
+        });
+        assert_eq!(
+            elsewhere.page_crop_box(1).expect("page 1 should exist"),
+            [0.0, 0.0, 600.0, 800.0]
+        );
+    }
+
+    #[test]
+    fn missing_boxes_default_to_us_letter() {
+        let doc = doc_with(Dictionary::new());
+        assert_eq!(
+            doc.page_media_box(1).expect("page 1 should exist"),
+            [0.0, 0.0, 612.0, 792.0]
+        );
+        assert_eq!(
+            doc.page_crop_box(1).expect("page 1 should exist"),
+            [0.0, 0.0, 612.0, 792.0]
+        );
+        assert_eq!(doc.page_rotation(1).expect("page 1 should exist"), 0);
+    }
+
+    #[test]
+    fn rotation_is_normalised_to_a_quarter_turn() {
+        for (rotate, expected) in [(-90, 270), (450, 90), (180, 180), (45, 0)] {
+            let doc = doc_with(dictionary! { "Rotate" => rotate });
+            assert_eq!(
+                doc.page_rotation(1).expect("page 1 should exist"),
+                expected,
+                "rotate {rotate}"
+            );
+        }
+    }
+
+    #[test]
+    fn page_number_out_of_range_is_an_error() {
+        let doc = doc_with(Dictionary::new());
+        assert!(doc.page_media_box(2).is_err());
+        assert!(doc.page_id(0).is_err());
+    }
 }
