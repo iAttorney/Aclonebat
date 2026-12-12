@@ -150,7 +150,7 @@ fn handle_tool_call(
             let page = args.get("page").and_then(Value::as_u64).unwrap_or(1) as u32;
             let dpi = args.get("dpi").and_then(Value::as_f64).unwrap_or(150.0) as f32;
             let output_path = args.get("output_path").and_then(Value::as_str).unwrap_or("");
-            match sessions.get(doc_id) {
+            match sessions.get_mut(doc_id) {
                 Some(session) => match session.render_page_png(page, dpi, None) {
                     Ok(bytes) => match std::fs::write(output_path, &bytes) {
                         Ok(()) => Ok(json!({ "rendered": output_path, "bytes": bytes.len() })),
@@ -198,9 +198,13 @@ fn handle_tool_call(
                 _ => PdfSaveMode::Incremental,
             };
             match sessions.get_mut(doc_id) {
-                Some(session) => session
-                    .save(output_path, mode)
-                    .map(|()| json!({ "saved": output_path })),
+                Some(session) => session.save(output_path, mode).map(|report| {
+                    json!({
+                        "saved": output_path,
+                        "mode_used": report.mode_used,
+                        "warnings": report.warnings
+                    })
+                }),
                 None => return tool_error(id, format!("unknown doc_id: {doc_id}")),
             }
         }

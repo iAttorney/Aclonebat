@@ -72,7 +72,7 @@ fn main() -> Result<()> {
             dpi,
             output,
         } => {
-            let session = DocumentSession::open(&path)?;
+            let mut session = DocumentSession::open(&path)?;
             let png = session.render_page_png(page, dpi, None)?;
             std::fs::write(&output, png)?;
             println!("rendered page {page} -> {}", output.display());

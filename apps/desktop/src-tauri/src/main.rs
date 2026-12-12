@@ -1,164 +1,213 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex, MutexGuard};
 
 use aclonebat_core::{
-    DissectedPageDom, DocumentSession, PdfDocumentInfo, PdfSaveMode, SearchHit, SemanticEditOp,
-    SemanticEditReport,
+    DissectedPageDom, DocumentSession, PdfDocumentInfo, PdfSaveMode, SaveReport, SearchHit,
+    SemanticEditOp, SemanticEditReport,
 };
+use tauri::ipc::Response;
 use tauri::State;
 
+const NO_DOCUMENT_OPEN: &str = "no PDF open";
+
+/// One open PDF, shared between the webview's async command handlers.
+///
+/// Every command runs on a blocking worker thread, so PDF parsing, dissection
+/// and PDFium rasterization never stall the Tauri main thread.
 struct AppState {
-    session: Mutex<Option<DocumentSession>>,
+    session: Arc<Mutex<Option<DocumentSession>>>,
 }
 
-#[tauri::command]
-fn open_pdf(path: String, state: State<'_, AppState>) -> Result<PdfDocumentInfo, String> {
-    let session = DocumentSession::open(&path).map_err(|e| e.to_string())?;
-    let info = session.info();
-    *state.session.lock().map_err(|e| e.to_string())? = Some(session);
-    Ok(info)
-}
+type SharedSession = Arc<Mutex<Option<DocumentSession>>>;
 
-#[tauri::command]
-fn inspect_page(page: u32, state: State<'_, AppState>) -> Result<DissectedPageDom, String> {
-    let mut guard = state.session.lock().map_err(|e| e.to_string())?;
-    let session = guard.as_mut().ok_or("no PDF open")?;
+/// Locks the session slot, mapping a poisoned mutex to an IPC error string.
+fn session_guard(session: &SharedSession) -> Result<MutexGuard<'_, Option<DocumentSession>>, String> {
     session
-        .inspect_page(page)
-        .cloned()
-        .map_err(|e| e.to_string())
+        .lock()
+        .map_err(|error| format!("session lock poisoned: {error}"))
+}
+
+/// Maps a blocking-task join failure to an IPC error string.
+fn join_error(error: tauri::Error) -> String {
+    format!("background task failed: {error}")
 }
 
 #[tauri::command]
-fn apply_edits(
+async fn open_pdf(path: String, state: State<'_, AppState>) -> Result<PdfDocumentInfo, String> {
+    let shared = Arc::clone(&state.session);
+    tauri::async_runtime::spawn_blocking(move || {
+        let opened = DocumentSession::open(&path).map_err(|error| error.to_string())?;
+        let info = opened.info();
+        *session_guard(&shared)? = Some(opened);
+        Ok(info)
+    })
+    .await
+    .map_err(join_error)?
+}
+
+#[tauri::command]
+async fn inspect_page(page: u32, state: State<'_, AppState>) -> Result<DissectedPageDom, String> {
+    let shared = Arc::clone(&state.session);
+    tauri::async_runtime::spawn_blocking(move || {
+        let mut guard = session_guard(&shared)?;
+        let session = guard.as_mut().ok_or(NO_DOCUMENT_OPEN)?;
+        session
+            .inspect_page(page)
+            .cloned()
+            .map_err(|error| error.to_string())
+    })
+    .await
+    .map_err(join_error)?
+}
+
+#[tauri::command]
+async fn apply_edits(
     page: u32,
     ops: Vec<SemanticEditOp>,
     dry_run: bool,
     state: State<'_, AppState>,
 ) -> Result<SemanticEditReport, String> {
-    let mut guard = state.session.lock().map_err(|e| e.to_string())?;
-    let session = guard.as_mut().ok_or("no PDF open")?;
-    session
-        .apply_edits(page, &ops, dry_run)
-        .map_err(|e| e.to_string())
+    let shared = Arc::clone(&state.session);
+    tauri::async_runtime::spawn_blocking(move || {
+        let mut guard = session_guard(&shared)?;
+        let session = guard.as_mut().ok_or(NO_DOCUMENT_OPEN)?;
+        session
+            .apply_edits(page, &ops, dry_run)
+            .map_err(|error| error.to_string())
+    })
+    .await
+    .map_err(join_error)?
 }
 
+/// Renders the current (edited) page to PNG and returns the raw bytes as an
+/// ArrayBuffer (never a JSON number array).
 #[tauri::command]
-fn render_page_png(page: u32, dpi: f32, state: State<'_, AppState>) -> Result<Vec<u8>, String> {
-    let guard = state.session.lock().map_err(|e| e.to_string())?;
-    let session = guard.as_ref().ok_or("no PDF open")?;
-    session
-        .render_page_png(page, dpi, None)
-        .map_err(|e| e.to_string())
-}
-
-#[tauri::command]
-fn undo_page(page: u32, state: State<'_, AppState>) -> Result<DissectedPageDom, String> {
-    let mut guard = state.session.lock().map_err(|e| e.to_string())?;
-    let session = guard.as_mut().ok_or("no PDF open")?;
-    session.undo(page).map_err(|e| e.to_string())?;
-    session
-        .inspect_page(page)
-        .cloned()
-        .map_err(|e| e.to_string())
-}
-
-#[tauri::command]
-fn search_pdf(query: String, state: State<'_, AppState>) -> Result<Vec<SearchHit>, String> {
-    let mut guard = state.session.lock().map_err(|e| e.to_string())?;
-    let session = guard.as_mut().ok_or("no PDF open")?;
-    session.search(&query).map_err(|e| e.to_string())
-}
-
-#[tauri::command]
-fn render_live_preview_png(
+async fn render_page_png(
     page: u32,
     dpi: f32,
     state: State<'_, AppState>,
-) -> Result<Vec<u8>, String> {
-    // Write the current edited session to a temp file (never the user's
-    // original), render it through a fresh session, then remove the temp.
-    let tmp_path =
-        std::env::temp_dir().join(format!("aclonebat_preview_{}.pdf", std::process::id()));
-
-    let save_result = {
-        let mut guard = state.session.lock().map_err(|e| e.to_string())?;
-        let session = guard.as_mut().ok_or("no PDF open")?;
+) -> Result<Response, String> {
+    let shared = Arc::clone(&state.session);
+    let png = tauri::async_runtime::spawn_blocking(move || {
+        let mut guard = session_guard(&shared)?;
+        let session = guard.as_mut().ok_or(NO_DOCUMENT_OPEN)?;
         session
-            .save(&tmp_path, PdfSaveMode::Incremental)
-            .map_err(|e| e.to_string())
-    };
-    if let Err(error) = save_result {
-        let _ = std::fs::remove_file(&tmp_path);
-        return Err(error);
-    }
-
-    let render_result = DocumentSession::open(&tmp_path)
-        .map_err(|e| e.to_string())
-        .and_then(|preview_session| {
-            preview_session
-                .render_page_png(page, dpi, None)
-                .map_err(|e| e.to_string())
-        });
-
-    let _ = std::fs::remove_file(&tmp_path);
-    render_result
+            .render_page_png(page, dpi, None)
+            .map_err(|error| error.to_string())
+    })
+    .await
+    .map_err(join_error)??;
+    Ok(Response::new(png))
 }
 
 #[tauri::command]
-fn pick_pdf_file() -> Result<Option<String>, String> {
-    #[cfg(not(windows))]
-    {
-        Err(
-            "Browse dialog is only available on Windows; type a local PDF path instead."
-                .to_string(),
-        )
-    }
-    #[cfg(windows)]
-    {
-        let script = "Add-Type -AssemblyName System.Windows.Forms; \
-            $dialog = New-Object System.Windows.Forms.OpenFileDialog; \
-            $dialog.Filter = 'PDF files (*.pdf)|*.pdf'; \
-            $dialog.Title = 'Open PDF'; \
-            if ($dialog.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) { Write-Output $dialog.FileName }";
-        let output = std::process::Command::new("powershell")
-            .args(["-NoProfile", "-STA", "-Command", script])
-            .output()
-            .map_err(|e| format!("failed to launch PowerShell file dialog: {e}"))?;
-        if !output.status.success() {
-            let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
-            return Err(if stderr.is_empty() {
-                "PowerShell file dialog failed".to_string()
-            } else {
-                stderr
-            });
-        }
-        let picked = String::from_utf8_lossy(&output.stdout).trim().to_string();
-        Ok(if picked.is_empty() {
-            None
+async fn undo_page(page: u32, state: State<'_, AppState>) -> Result<DissectedPageDom, String> {
+    let shared = Arc::clone(&state.session);
+    tauri::async_runtime::spawn_blocking(move || {
+        let mut guard = session_guard(&shared)?;
+        let session = guard.as_mut().ok_or(NO_DOCUMENT_OPEN)?;
+        session.undo(page).map_err(|error| error.to_string())?;
+        session
+            .inspect_page(page)
+            .cloned()
+            .map_err(|error| error.to_string())
+    })
+    .await
+    .map_err(join_error)?
+}
+
+/// Number of undoable edit transactions still available on `page`.
+#[tauri::command]
+async fn page_undo_depth(page: u32, state: State<'_, AppState>) -> Result<usize, String> {
+    let shared = Arc::clone(&state.session);
+    tauri::async_runtime::spawn_blocking(move || {
+        let guard = session_guard(&shared)?;
+        let session = guard.as_ref().ok_or(NO_DOCUMENT_OPEN)?;
+        Ok(session.page_undo_depth(page))
+    })
+    .await
+    .map_err(join_error)?
+}
+
+#[tauri::command]
+async fn search_pdf(query: String, state: State<'_, AppState>) -> Result<Vec<SearchHit>, String> {
+    let shared = Arc::clone(&state.session);
+    tauri::async_runtime::spawn_blocking(move || {
+        let mut guard = session_guard(&shared)?;
+        let session = guard.as_mut().ok_or(NO_DOCUMENT_OPEN)?;
+        session.search(&query).map_err(|error| error.to_string())
+    })
+    .await
+    .map_err(join_error)?
+}
+
+/// Saves the edited document. Refuses to write over the PDF that was opened.
+#[tauri::command]
+async fn save_pdf(
+    output_path: String,
+    compact: bool,
+    state: State<'_, AppState>,
+) -> Result<SaveReport, String> {
+    let shared = Arc::clone(&state.session);
+    tauri::async_runtime::spawn_blocking(move || {
+        let mut guard = session_guard(&shared)?;
+        let session = guard.as_mut().ok_or(NO_DOCUMENT_OPEN)?;
+        let mode = if compact {
+            PdfSaveMode::Compact
         } else {
-            Some(picked)
-        })
-    }
+            PdfSaveMode::Incremental
+        };
+        session
+            .save(&output_path, mode)
+            .map_err(|error| error.to_string())
+    })
+    .await
+    .map_err(join_error)?
 }
 
 #[tauri::command]
-fn save_pdf(output_path: String, compact: bool, state: State<'_, AppState>) -> Result<(), String> {
-    let mut guard = state.session.lock().map_err(|e| e.to_string())?;
-    let session = guard.as_mut().ok_or("no PDF open")?;
-    let mode = if compact {
-        PdfSaveMode::Compact
-    } else {
-        PdfSaveMode::Incremental
-    };
-    session.save(&output_path, mode).map_err(|e| e.to_string())
+async fn pick_pdf_file() -> Result<Option<String>, String> {
+    tauri::async_runtime::spawn_blocking(pick_pdf_file_blocking)
+        .await
+        .map_err(join_error)?
+}
+
+/// Native "Open PDF" dialog. The desktop build targets Windows, where the
+/// shell's dialog is available without pulling in a network-capable crate.
+#[cfg(windows)]
+fn pick_pdf_file_blocking() -> Result<Option<String>, String> {
+    let script = "Add-Type -AssemblyName System.Windows.Forms; \
+        $dialog = New-Object System.Windows.Forms.OpenFileDialog; \
+        $dialog.Filter = 'PDF files (*.pdf)|*.pdf'; \
+        $dialog.Title = 'Open PDF'; \
+        if ($dialog.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) { Write-Output $dialog.FileName }";
+    let output = std::process::Command::new("powershell")
+        .args(["-NoProfile", "-STA", "-Command", script])
+        .output()
+        .map_err(|error| format!("failed to launch the PowerShell file dialog: {error}"))?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+        return Err(if stderr.is_empty() {
+            "PowerShell file dialog failed".to_string()
+        } else {
+            stderr
+        });
+    }
+    let picked = String::from_utf8_lossy(&output.stdout).trim().to_string();
+    Ok(if picked.is_empty() { None } else { Some(picked) })
+}
+
+#[cfg(not(windows))]
+fn pick_pdf_file_blocking() -> Result<Option<String>, String> {
+    Err("The browse dialog is only available on Windows; type a local PDF path instead."
+        .to_string())
 }
 
 fn main() {
     tauri::Builder::default()
         .manage(AppState {
-            session: Mutex::new(None),
+            session: Arc::new(Mutex::new(None)),
         })
         .invoke_handler(tauri::generate_handler![
             open_pdf,
@@ -167,8 +216,8 @@ fn main() {
             render_page_png,
             save_pdf,
             undo_page,
+            page_undo_depth,
             search_pdf,
-            render_live_preview_png,
             pick_pdf_file
         ])
         .run(tauri::generate_context!())

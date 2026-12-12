@@ -23,6 +23,7 @@ dependencies = [
  "aclonebat-ocr",
  "aclonebat-pde",
  "aclonebat-render",
+ "lopdf",
  "serde",
  "thiserror",
 ]

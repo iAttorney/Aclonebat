@@ -1,4 +1,6 @@
-use aclonebat_dissect::PageDom;
+use std::collections::VecDeque;
+
+use aclonebat_dissect::{NodeKind, PageDom};
 use aclonebat_pde::Rect;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -58,19 +60,26 @@ pub struct EditReport {
     pub warnings: Vec<EditWarning>,
 }
 
-/// Snapshot-backed undo stack for transactional DOM edits.
+/// Maximum number of snapshots an [`UndoStack`] retains; older ones are dropped.
+pub const MAX_UNDO_DEPTH: usize = 100;
+
+/// Snapshot-backed undo stack for transactional DOM edits, capped at
+/// [`MAX_UNDO_DEPTH`] snapshots (the oldest snapshot is evicted first).
 #[derive(Debug, Default)]
 pub struct UndoStack {
-    history: Vec<PageDom>,
+    history: VecDeque<PageDom>,
 }
 
 impl UndoStack {
     pub fn push(&mut self, snapshot: PageDom) {
-        self.history.push(snapshot);
+        if self.history.len() >= MAX_UNDO_DEPTH {
+            self.history.pop_front();
+        }
+        self.history.push_back(snapshot);
     }
 
     pub fn pop(&mut self) -> Result<PageDom, EditError> {
-        self.history.pop().ok_or(EditError::EmptyUndoStack)
+        self.history.pop_back().ok_or(EditError::EmptyUndoStack)
     }
 
     pub fn len(&self) -> usize {
@@ -123,7 +132,10 @@ pub fn apply_dom_edits(
                     && result.estimated_height > box_height_pt
                 {
                     // Expand downward (PDF y0 is the bottom edge) so the
-                    // box height becomes exactly the estimated height.
+                    // box height becomes exactly the estimated height. The
+                    // top-left anchor (x0, y1) is left untouched: write-back
+                    // derives move deltas from that edge, so this resize
+                    // never turns into a content move.
                     node.bbox.y0 = node.bbox.y1 - result.estimated_height;
                     still_overflowed = false;
                 }
@@ -148,33 +160,36 @@ pub fn apply_dom_edits(
                 node.text = Some(text.clone());
             }
             EditOp::DeleteNode { node_id } => {
-                let before = working.nodes.len();
-                working.nodes.retain(|n| n.id != *node_id);
-                if working.nodes.len() == before {
-                    return Err(EditError::NodeNotFound(node_id.clone()));
-                }
+                let is_table = find_kind(&working, node_id)? == NodeKind::Table;
+                // Deleting a table also deletes its cells (`{table_id}/r..c..`).
+                working
+                    .nodes
+                    .retain(|n| n.id != *node_id && !(is_table && is_child_of(&n.id, node_id)));
             }
             EditOp::MoveNode { node_id, dx, dy } => {
-                let node = working
+                let is_table = find_kind(&working, node_id)? == NodeKind::Table;
+                // Moving a table carries its cells along so the DOM stays consistent.
+                for node in working
                     .nodes
                     .iter_mut()
-                    .find(|n| n.id == *node_id)
-                    .ok_or_else(|| EditError::NodeNotFound(node_id.clone()))?;
-                node.bbox = Rect::new(
-                    node.bbox.x0 + dx,
-                    node.bbox.y0 + dy,
-                    node.bbox.x1 + dx,
-                    node.bbox.y1 + dy,
-                );
+                    .filter(|n| n.id == *node_id || (is_table && is_child_of(&n.id, node_id)))
+                {
+                    node.bbox = Rect::new(
+                        node.bbox.x0 + dx,
+                        node.bbox.y0 + dy,
+                        node.bbox.x1 + dx,
+                        node.bbox.y1 + dy,
+                    );
+                }
             }
         }
     }
 
     if !dry_run {
+        let previous = std::mem::replace(dom, working);
         if let Some(stack) = undo {
-            stack.push(dom.clone());
+            stack.push(previous);
         }
-        *dom = working;
     }
 
     Ok(EditReport {
@@ -182,6 +197,19 @@ pub fn apply_dom_edits(
         dry_run,
         warnings,
     })
+}
+
+fn find_kind(dom: &PageDom, node_id: &str) -> Result<NodeKind, EditError> {
+    dom.nodes
+        .iter()
+        .find(|n| n.id == node_id)
+        .map(|n| n.kind)
+        .ok_or_else(|| EditError::NodeNotFound(node_id.to_string()))
+}
+
+fn is_child_of(id: &str, parent_id: &str) -> bool {
+    id.strip_prefix(parent_id)
+        .is_some_and(|rest| rest.starts_with('/'))
 }
 
 #[cfg(test)]
@@ -228,5 +256,48 @@ mod tests {
 
         dom = undo.pop().unwrap();
         assert_eq!(dom.nodes[0].text.as_deref(), Some("Hello world"));
+    }
+
+    #[test]
+    fn undo_stack_is_capped_and_evicts_oldest() {
+        let mut undo = UndoStack::default();
+        for i in 0..(MAX_UNDO_DEPTH + 5) {
+            let mut dom = sample_dom();
+            dom.page_number = i as u32;
+            undo.push(dom);
+        }
+        assert_eq!(undo.len(), MAX_UNDO_DEPTH);
+        let mut last = None;
+        while let Ok(dom) = undo.pop() {
+            last = Some(dom.page_number);
+        }
+        assert_eq!(last, Some(5));
+    }
+
+    #[test]
+    fn moving_and_deleting_a_table_carries_its_cells() {
+        let mut dom = sample_dom();
+        dom.nodes[0].kind = NodeKind::Table;
+        dom.nodes[0].id = "p1/t0".into();
+        dom.nodes[0].text = None;
+        let mut cell = dom.nodes[0].clone();
+        cell.id = "p1/t0/r0c0".into();
+        cell.kind = NodeKind::TableCell;
+        cell.text = Some("cell".into());
+        dom.nodes.push(cell);
+
+        let ops = vec![EditOp::MoveNode {
+            node_id: "p1/t0".into(),
+            dx: 10.0,
+            dy: 0.0,
+        }];
+        apply_dom_edits(&mut dom, &ops, false, None).unwrap();
+        assert_eq!(dom.nodes[1].bbox.x0, 82.0);
+
+        let ops = vec![EditOp::DeleteNode {
+            node_id: "p1/t0".into(),
+        }];
+        apply_dom_edits(&mut dom, &ops, false, None).unwrap();
+        assert!(dom.nodes.is_empty());
     }
 }
