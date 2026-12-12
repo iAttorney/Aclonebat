@@ -1,15 +1,17 @@
 use std::collections::BTreeMap;
 
 use aclonebat_cos::{CosDocument, CosError};
-use lopdf::content::Content;
-use lopdf::{Document, Encoding, Object, ObjectId};
+use lopdf::content::{Content, Operation};
+use lopdf::{Dictionary, Document, Object, ObjectId};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
+mod font;
+mod interp;
 pub mod move_ops;
 pub mod redact;
 
-pub use move_ops::move_page_ops;
+pub use move_ops::{PageOpEdits, apply_page_op_edits, move_page_ops};
 
 #[derive(Debug, Error)]
 pub enum PdeError {
@@ -17,6 +19,9 @@ pub enum PdeError {
     Cos(#[from] CosError),
     #[error("failed to decode page content stream: {0}")]
     ContentDecode(#[from] lopdf::Error),
+    /// The replacement text contains a character the operator's font cannot show.
+    #[error("font {font} cannot encode character {ch:?}")]
+    Unencodable { font: String, ch: char },
 }
 
 /// Axis-aligned bounding box in PDF user space (`[x0, y0, x1, y1]`, origin bottom-left).
@@ -111,248 +116,101 @@ pub struct PdePageContent {
     pub elements: Vec<PdeElement>,
 }
 
-#[derive(Debug, Clone)]
-struct GraphicsState {
-    font_name: String,
-    font_size: f32,
-    ctm: [f32; 6],
-    text_matrix: [f32; 6],
-    line_matrix: [f32; 6],
-    leading: f32,
-}
-
-impl Default for GraphicsState {
-    fn default() -> Self {
-        Self {
-            font_name: String::new(),
-            font_size: 12.0,
-            ctm: [1.0, 0.0, 0.0, 1.0, 0.0, 0.0],
-            text_matrix: [1.0, 0.0, 0.0, 1.0, 0.0, 0.0],
-            line_matrix: [1.0, 0.0, 0.0, 1.0, 0.0, 0.0],
-            leading: 0.0,
-        }
-    }
-}
-
-/// Extracts typed PDE elements from a page's PDF content stream using `lopdf`.
+/// Extracts typed PDE elements (text runs, painted paths, images — including
+/// those nested in Form XObjects) from a page's content stream.
 pub fn extract_page_pde(doc: &CosDocument, page_number: u32) -> Result<PdePageContent, PdeError> {
+    let (page, _, _) = analyze_page(doc, page_number)?;
+    Ok(page)
+}
+
+/// Interprets a page and returns its elements, the page-level operator trace
+/// and the decoded page-level operators.
+pub(crate) fn analyze_page(
+    doc: &CosDocument,
+    page_number: u32,
+) -> Result<(PdePageContent, interp::PageTrace, Vec<Operation>), PdeError> {
     let page_id = doc.page_id(page_number)?;
-    let mb = doc.page_media_box(page_number)?;
-    let media_box = Rect::new(mb[0], mb[1], mb[2], mb[3]);
+    let media_box = rect_from(doc.page_media_box(page_number)?);
+    let crop_box = rect_from(doc.page_crop_box(page_number)?);
+    let rotation = doc.page_rotation(page_number)?;
 
     let raw_content = doc.inner().get_page_content(page_id)?;
     let content = Content::decode(&raw_content)?;
-    let encodings = font_encodings(doc.inner(), page_id);
+    let resources = page_resources(doc.inner(), page_id);
 
-    let mut stack: Vec<GraphicsState> = Vec::new();
-    let mut gs = GraphicsState::default();
-    let mut elements = Vec::new();
+    let mut interpreter = interp::Interpreter::new(doc.inner());
+    interpreter.run_page(&content.operations, resources);
+    let (elements, trace) = interpreter.finish();
 
-    for (op_index, op) in content.operations.iter().enumerate() {
-        match op.operator.as_str() {
-            "q" => stack.push(gs.clone()),
-            "Q" => {
-                if let Some(prev) = stack.pop() {
-                    gs = prev;
-                }
-            }
-            "cm" if op.operands.len() == 6 => {
-                if let Some(m) = operands_as_matrix(&op.operands) {
-                    gs.ctm = mul_matrix(m, gs.ctm);
-                }
-            }
-            "BT" => {
-                gs.text_matrix = [1.0, 0.0, 0.0, 1.0, 0.0, 0.0];
-                gs.line_matrix = gs.text_matrix;
-            }
-            "Tf" if op.operands.len() >= 2 => {
-                if let Ok(name) = op.operands[0].as_name() {
-                    gs.font_name = String::from_utf8_lossy(name).into_owned();
-                }
-                if let Some(size) = obj_as_f32(&op.operands[1]) {
-                    gs.font_size = size;
-                }
-            }
-            "TL" if !op.operands.is_empty() => {
-                if let Some(leading) = obj_as_f32(&op.operands[0]) {
-                    gs.leading = leading;
-                }
-            }
-            "Tm" if op.operands.len() == 6 => {
-                if let Some(m) = operands_as_matrix(&op.operands) {
-                    gs.text_matrix = m;
-                    gs.line_matrix = m;
-                }
-            }
-            "Td" | "TD" if op.operands.len() >= 2 => {
-                let tx = obj_as_f32(&op.operands[0]).unwrap_or(0.0);
-                let ty = obj_as_f32(&op.operands[1]).unwrap_or(0.0);
-                if op.operator == "TD" {
-                    gs.leading = -ty;
-                }
-                let t = [1.0, 0.0, 0.0, 1.0, tx, ty];
-                gs.line_matrix = mul_matrix(t, gs.line_matrix);
-                gs.text_matrix = gs.line_matrix;
-            }
-            "T*" => {
-                let t = [1.0, 0.0, 0.0, 1.0, 0.0, -gs.leading];
-                gs.line_matrix = mul_matrix(t, gs.line_matrix);
-                gs.text_matrix = gs.line_matrix;
-            }
-            "Tj" | "'" | "\"" => {
-                if op.operator == "'" || op.operator == "\"" {
-                    let t = [1.0, 0.0, 0.0, 1.0, 0.0, -gs.leading];
-                    gs.line_matrix = mul_matrix(t, gs.line_matrix);
-                    gs.text_matrix = gs.line_matrix;
-                }
-                if let Some(text) = op
-                    .operands
-                    .last()
-                    .and_then(|operand| decode_pdf_string(operand, &encodings, &gs.font_name))
-                    && !text.is_empty()
-                {
-                    let (x, y, effective_size) = text_origin(&gs);
-                    let est_width = (text.chars().count() as f32) * effective_size * 0.55;
-                    elements.push(PdeElement::TextRun(TextRun {
-                        text,
-                        font_name: gs.font_name.clone(),
-                        font_size: effective_size,
-                        bbox: Rect::new(x, y, x + est_width, y + effective_size),
-                        op_index,
-                        in_form: false,
-                    }));
-                    advance_text_x(&mut gs, est_width);
-                }
-            }
-            "TJ" => {
-                if let Some(Object::Array(items)) = op.operands.first() {
-                    let mut combined = String::new();
-                    let mut extra_kern_pt = 0.0f32;
-                    for item in items {
-                        if let Some(s) = decode_pdf_string(item, &encodings, &gs.font_name) {
-                            combined.push_str(&s);
-                        } else if let Some(kern) = obj_as_f32(item) {
-                            extra_kern_pt += -kern / 1000.0 * gs.font_size;
-                            if kern < -180.0 {
-                                combined.push(' ');
-                            }
-                        }
-                    }
-                    if !combined.is_empty() {
-                        let (x, y, effective_size) = text_origin(&gs);
-                        let est_width = ((combined.chars().count() as f32) * effective_size * 0.55
-                            + extra_kern_pt)
-                            .max(effective_size * 0.3);
-                        elements.push(PdeElement::TextRun(TextRun {
-                            text: combined,
-                            font_name: gs.font_name.clone(),
-                            font_size: effective_size,
-                            bbox: Rect::new(x, y, x + est_width, y + effective_size),
-                            op_index,
-                            in_form: false,
-                        }));
-                        advance_text_x(&mut gs, est_width);
-                    }
-                }
-            }
-            "Do" if !op.operands.is_empty() => {
-                if let Ok(name) = op.operands[0].as_name() {
-                    let x0 = gs.ctm[4];
-                    let y0 = gs.ctm[5];
-                    let x1 = x0 + gs.ctm[0];
-                    let y1 = y0 + gs.ctm[3];
-                    elements.push(PdeElement::Image(ImagePlacement {
-                        xobject_name: String::from_utf8_lossy(name).into_owned(),
-                        bbox: Rect::new(x0, y0, x1, y1),
-                        op_index,
-                        in_form: false,
-                    }));
-                }
-            }
-            _ => {}
-        }
-    }
-
-    Ok(PdePageContent {
+    let page = PdePageContent {
         page_number,
         media_box,
-        crop_box: media_box,
-        rotation: 0,
+        crop_box,
+        rotation,
         elements,
-    })
+    };
+    Ok((page, trace, content.operations))
 }
 
-/// Replaces the text operands of selected operators in a page's content stream.
-///
-/// `replacements` maps a content-stream operator index (as reported in
-/// [`TextRun::op_index`]) to the new text. Only `Tj` and `TJ` operators are
-/// replaced: a `Tj` operand becomes a single
-/// `Object::string_literal(new_text)` and a `TJ` operand becomes
-/// `Object::Array(vec![Object::string_literal(new_text)])`. Every other
-/// operator — and any index that does not identify a `Tj`/`TJ` operator — is
-/// left untouched and is not counted. If nothing is replaced the content
-/// stream is not rewritten.
-///
-/// The new text is stored verbatim as literal-string bytes, so callers must
-/// supply text already encodable in the active font's encoding (for example
-/// ASCII/WinAnsi text for a simple font). Returns the number of replaced
-/// operators.
+/// Replaces the text of selected text-showing operators (one operator per
+/// entry). Thin wrapper over [`apply_page_op_edits`], which should be
+/// preferred; returns the number of replaced operators.
 pub fn rewrite_page_text_ops(
     doc: &mut CosDocument,
     page_number: u32,
     replacements: &[(usize, String)],
 ) -> Result<usize, PdeError> {
-    let page_id = doc.page_id(page_number)?;
-    let raw_content = doc.inner().get_page_content(page_id)?;
-    let mut content = Content::decode(&raw_content)?;
-
     // If an index appears more than once, the last replacement wins.
-    let replacement_map: BTreeMap<usize, &String> = replacements
+    let by_index: BTreeMap<usize, &String> = replacements
         .iter()
         .map(|(op_index, text)| (*op_index, text))
         .collect();
+    let edits = PageOpEdits {
+        replacements: by_index
+            .into_iter()
+            .map(|(op_index, text)| (vec![op_index], text.clone()))
+            .collect(),
+        ..PageOpEdits::default()
+    };
+    let outcome = move_ops::apply_edits(doc, page_number, &edits)?;
+    Ok(outcome.replaced)
+}
 
-    let mut replaced = 0;
-    for (op_index, op) in content.operations.iter_mut().enumerate() {
-        let Some(new_text) = replacement_map.get(&op_index) else {
-            continue;
-        };
-        match op.operator.as_str() {
-            "Tj" => {
-                op.operands = vec![Object::string_literal(new_text.as_str())];
-                replaced += 1;
-            }
-            "TJ" => {
-                op.operands = vec![Object::Array(vec![Object::string_literal(
-                    new_text.as_str(),
-                )])];
-                replaced += 1;
-            }
-            _ => {}
+fn rect_from(b: [f32; 4]) -> Rect {
+    Rect::new(b[0], b[1], b[2], b[3])
+}
+
+/// Resolves the page's (possibly inherited, possibly indirect) `/Resources`.
+fn page_resources(doc: &Document, page_id: ObjectId) -> Option<&Dictionary> {
+    let mut node_id = page_id;
+    for _ in 0..64 {
+        let dict = doc.get_dictionary(node_id).ok()?;
+        if let Ok(resources) = dict.get(b"Resources") {
+            return doc
+                .dereference(resources)
+                .ok()
+                .and_then(|(_, obj)| obj.as_dict().ok());
         }
+        node_id = dict.get(b"Parent").and_then(Object::as_reference).ok()?;
     }
+    None
+}
 
-    if replaced == 0 {
-        return Ok(0);
+pub(crate) const IDENTITY: [f32; 6] = [1.0, 0.0, 0.0, 1.0, 0.0, 0.0];
+
+pub(crate) fn translation(tx: f32, ty: f32) -> [f32; 6] {
+    [1.0, 0.0, 0.0, 1.0, tx, ty]
+}
+
+/// Maps a point through a PDF matrix (row-vector convention).
+pub(crate) fn transform_point(m: [f32; 6], x: f32, y: f32) -> (f32, f32) {
+    (x * m[0] + y * m[2] + m[4], x * m[1] + y * m[3] + m[5])
+}
+
+pub(crate) fn operands_as_matrix(ops: &[Object]) -> Option<[f32; 6]> {
+    if ops.len() < 6 {
+        return None;
     }
-    let encoded = content.encode()?;
-    doc.inner_mut().change_page_content(page_id, encoded)?;
-    Ok(replaced)
-}
-
-fn text_origin(gs: &GraphicsState) -> (f32, f32, f32) {
-    let m = mul_matrix(gs.text_matrix, gs.ctm);
-    let scale_y = (m[2] * m[2] + m[3] * m[3]).sqrt().max(0.01);
-    (m[4], m[5], (gs.font_size * scale_y).abs())
-}
-
-fn advance_text_x(gs: &mut GraphicsState, width_user_space: f32) {
-    let m = mul_matrix(gs.text_matrix, gs.ctm);
-    let scale_x = (m[0] * m[0] + m[1] * m[1]).sqrt().max(0.01);
-    gs.text_matrix[4] += width_user_space / scale_x;
-}
-
-fn operands_as_matrix(ops: &[Object]) -> Option<[f32; 6]> {
     Some([
         obj_as_f32(&ops[0])?,
         obj_as_f32(&ops[1])?,
@@ -363,7 +221,8 @@ fn operands_as_matrix(ops: &[Object]) -> Option<[f32; 6]> {
     ])
 }
 
-fn mul_matrix(a: [f32; 6], b: [f32; 6]) -> [f32; 6] {
+/// Matrix product `a × b` (apply `a` first, then `b`).
+pub(crate) fn mul_matrix(a: [f32; 6], b: [f32; 6]) -> [f32; 6] {
     [
         a[0] * b[0] + a[1] * b[2],
         a[0] * b[1] + a[1] * b[3],
@@ -374,42 +233,12 @@ fn mul_matrix(a: [f32; 6], b: [f32; 6]) -> [f32; 6] {
     ]
 }
 
-fn obj_as_f32(obj: &Object) -> Option<f32> {
+pub(crate) fn obj_as_f32(obj: &Object) -> Option<f32> {
     match obj {
         Object::Real(v) => Some(*v),
         Object::Integer(v) => Some(*v as f32),
         _ => None,
     }
-}
-
-/// Builds the font-name -> encoding cache for a page.
-///
-/// Fonts whose encoding cannot be determined are simply absent from the
-/// cache; [`decode_pdf_string`] falls back to lossy UTF-8 for those.
-fn font_encodings<'a>(doc: &'a Document, page_id: ObjectId) -> BTreeMap<Vec<u8>, Encoding<'a>> {
-    let mut encodings = BTreeMap::new();
-    if let Ok(fonts) = doc.get_page_fonts(page_id) {
-        for (name, font_dict) in fonts {
-            if let Ok(encoding) = font_dict.get_font_encoding(doc) {
-                encodings.insert(name, encoding);
-            }
-        }
-    }
-    encodings
-}
-
-fn decode_pdf_string(
-    obj: &Object,
-    encodings: &BTreeMap<Vec<u8>, Encoding<'_>>,
-    font_name: &str,
-) -> Option<String> {
-    let bytes = obj.as_str().ok()?;
-    Some(
-        encodings
-            .get(font_name.as_bytes())
-            .and_then(|encoding| Document::decode_text(encoding, bytes).ok())
-            .unwrap_or_else(|| String::from_utf8_lossy(bytes).into_owned()),
-    )
 }
 
 #[cfg(test)]
