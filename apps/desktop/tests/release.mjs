@@ -46,7 +46,7 @@ try {
   await evaluate(`loadDocument(${JSON.stringify(pdf)})`);
   assert.equal(await evaluate("state.renderedPage"), 1, await evaluate("el.statusMessage.textContent"));
   const size = await evaluate(`(async () => {
-    const data = await tauriInvoke("inspect_page", {page: 1});
+    const data = await tauriInvoke("page", {page: 1, action: {type: "inspect"}});
     cancelPrefetch();
     state.zoom = 2;
     updatePageSize();
@@ -76,7 +76,7 @@ try {
         .then(() => "completed", error => String(error)) : null;
       if (background) await new Promise(resolve => setTimeout(resolve, 12));
       const op = i < 3 ? {op:"move_node", node_id:node.id, dx:1, dy:0}
-        : {op:"replace_text", node_id:node.id, text:i % 2 ? node.text[0] : node.text, overflow:"auto"};
+        : {op:"replace_text", node_id:node.id, text:i % 2 ? node.text[0] : node.text};
       const start = performance.now();
       await invokeApplyEdits(1, [op], false);
       const applied = performance.now();
@@ -88,7 +88,7 @@ try {
     if (state.undoDepth !== 5 || findNode(node.id).text !== node.text) throw Error("Undo failed");
     // A missing glyph must leave the existing transaction and frame intact.
     try {
-      await invokeApplyEdits(1, [{op:"replace_text", node_id:node.id, text:"🪐", overflow:"auto"}], false);
+      await invokeApplyEdits(1, [{op:"replace_text", node_id:node.id, text:"🪐"}], false);
       throw Error("Unsupported glyph was committed");
     } catch (error) {
       if (!String(error).includes("cannot encode")) throw error;

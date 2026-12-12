@@ -1,9 +1,0 @@
-[package]
-name = "aclonebat-cos"
-version.workspace = true
-edition.workspace = true
-
-[dependencies]
-lopdf.workspace = true
-serde.workspace = true
-thiserror.workspace = true

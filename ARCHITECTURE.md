@@ -94,25 +94,26 @@ flowchart TD
 
 ---
 
-## Part 4: The 5-Layer Rust Workspace Layout
+## Part 4: Workspace Layout
+
+The layers below are modules of one crate, not separate crates: they share
+one error type and are only ever used together.
 
 ```text
 aclonebat/
-├── Cargo.toml                      # Workspace manifest
+├── Cargo.toml                      # Workspace manifest + shared lint policy (clippy.toml holds thresholds)
 ├── crates/
-│   ├── aclonebat-cos/              # Layer 1: COS parser, xref, streams, incremental/full writer
-│   ├── aclonebat-pd/               # Layer 2: PDDoc, PDPage, Fonts, Annots, AcroForm, StructTree, Redact
-│   ├── aclonebat-pde/              # Layer 3: Content-stream interpreter -> mutable PDE display list -> writer
-│   ├── aclonebat-dissect/          # Layer 4a: Geometric + optional local ONNX layout & table/column/list dissector
-│   ├── aclonebat-ocr/              # Layer 4b: Offline OCR (ocrs / local ONNX) -> aligned invisible/editable text
-│   ├── aclonebat-edit/             # Layer 5: Semantic DOM, R-Tree spatial index, parley/harfrust reflow, font subsetter, undo
-│   ├── aclonebat-render/           # Local page/region rasterizer (PNG/RGBA tiles + overlay compositor)
-│   ├── aclonebat-core/             # Unified Session/Transaction facade + JSON Patch schema
-│   ├── aclonebat-cli/              # `aclonebat` CLI binary
-│   ├── aclonebat-mcp/              # `aclonebat mcp` local stdio MCP server
-│   └── aclonebat-ui/               # Desktop GUI (direct manipulation, zero-clutter UX)
-└── tests/
-    └── corpus/                     # Golden PDFs (multi-column, tables, CJK/RTL, forms, scanned, encrypted)
+│   ├── aclonebat-core/
+│   │   ├── src/pdf.rs              # Layer 1: lopdf document, page geometry, incremental append / compact rewrite
+│   │   ├── src/font.rs             # Layer 2: simple + composite font decode/encode, ToUnicode, widths
+│   │   ├── src/content.rs          # Layer 3: content-stream interpreter -> positioned elements
+│   │   ├── src/rewrite.rs          # Layer 3: per-operator rewrite (replace / move / delete) + physical redaction
+│   │   ├── src/dissect/            # Layer 4: rules, lines, columns, tables, graphics -> Semantic DOM
+│   │   ├── src/session.rs          # Layer 5: Session, DOM-diff edits, undo, search, save
+│   │   ├── src/render.rs           # PDFium page/region rasterizer
+│   │   └── tests/e2e.rs            # open -> dissect -> edit/move/redact -> save -> reload
+│   └── aclonebat-cli/              # `aclonebat` CLI; `aclonebat mcp` is the local stdio MCP server (src/mcp.rs)
+└── apps/desktop/                   # Tauri v2 desktop app (src-tauri = thin adapter, dist = plain JS UI)
 ```
 
 ### Key Technical Solutions in Each Layer

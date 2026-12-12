@@ -13,14 +13,14 @@ This file defines mandatory coding standards and architectural invariants for al
 
 ## 2. Hard Architectural Invariants
 - **100% Local, Zero Network**:
-  - `aclonebat-core` and all engine crates (`cos`, `pd`, `pde`, `dissect`, `ocr`, `edit`, `render`) MUST NOT depend on any HTTP client, network socket, or telemetry crate.
+  - `aclonebat-core` (engine modules `pdf`, `font`, `content`, `rewrite`, `dissect`, `session`, `render`) MUST NOT depend on any HTTP client, network socket, or telemetry crate.
   - No cloud services, no remote font downloads, no update checkers.
 - **One Core, Three Surfaces**:
   - All document operations live in `aclonebat-core`.
-  - `aclonebat-ui` (Tauri v2), `aclonebat-cli`, and `aclonebat-mcp` (local stdio MCP) are thin adapters over `aclonebat-core` and MUST NOT duplicate PDF logic.
+  - the desktop app (`apps/desktop`, Tauri v2), `aclonebat-cli`, and its `aclonebat mcp` subcommand (local stdio MCP) are thin adapters over `aclonebat-core` and MUST NOT duplicate PDF logic.
 - **Rendering vs. Editing Split**:
   - **PDFium (`pdfium-render`)** owns high-fidelity local page/region rasterization (viewing + LLM visual diffs).
-  - **Rust engine (`lopdf` + `aclonebat-pde` + `aclonebat-edit`)** owns COS/PDE dissection, Semantic DOM, text reflow, font subsetting, true physical redaction, and incremental PDF writes.
+  - **Rust engine (`lopdf` + `aclonebat-core`)** owns content-stream interpretation, dissection, the Semantic DOM, per-operator rewrites, true physical redaction, and incremental PDF writes.
 - **Non-Destructive & Transactional**:
   - Never overwrite a user's original PDF in place unless explicitly requested.
   - Default saves use incremental PDF updates; untouched pages stay intact.
@@ -43,4 +43,5 @@ This file defines mandatory coding standards and architectural invariants for al
 - **Prefer end-to-end (E2E) tests over granular unit tests.**
   - Do not write unit tests for every small helper or isolated feature.
   - Focus test coverage on realistic E2E flows (e.g., open → dissect → edit/move/redact → save → reload & verify, plus desktop UI E2E checks for user interactions).
-- Run `cargo test --workspace` and `cargo clippy --workspace --all-targets` before considering a change complete.
+- Run `cargo test --workspace` and `cargo clippy --workspace --all-targets` before considering a change complete. The lint policy lives in `[workspace.lints]` (root `Cargo.toml`) with thresholds in `clippy.toml`; do not silence a lint without `#[allow(..., reason = "...")]`.
+- Desktop changes: `cargo clippy --manifest-path apps/desktop/src-tauri/Cargo.toml --all-targets`, `node apps/desktop/tests/dense.mjs` (headless Edge, mock backend), and after `cargo build --release` there, `node apps/desktop/tests/release.mjs <pdf>`.

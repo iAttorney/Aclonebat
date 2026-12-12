@@ -1,5 +1,6 @@
 /target
 **/target
+.claude/
 apps/desktop/node_modules
 *.pdf.tmp
 .DS_Store

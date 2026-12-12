@@ -4,14 +4,12 @@ version.workspace = true
 edition.workspace = true
 
 [dependencies]
-aclonebat-cos.workspace = true
-aclonebat-dissect.workspace = true
-aclonebat-edit.workspace = true
-aclonebat-ocr.workspace = true
-aclonebat-pde.workspace = true
-aclonebat-render.workspace = true
+image.workspace = true
+lopdf.workspace = true
+pdfium-render.workspace = true
+rstar.workspace = true
 serde.workspace = true
 thiserror.workspace = true
 
-[dev-dependencies]
-lopdf.workspace = true
+[lints]
+workspace = true

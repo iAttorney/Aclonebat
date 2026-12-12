@@ -6,21 +6,10 @@ version = 4
 name = "aclonebat-core"
 version = "0.1.0"
 dependencies = [
- "aclonebat-cos",
- "aclonebat-dissect",
- "aclonebat-edit",
- "aclonebat-ocr",
- "aclonebat-pde",
- "aclonebat-render",
- "serde",
- "thiserror 2.0.21",
-]
-
-[[package]]
-name = "aclonebat-cos"
-version = "0.1.0"
-dependencies = [
+ "image",
  "lopdf",
+ "pdfium-render",
+ "rstar",
  "serde",
  "thiserror 2.0.21",
 ]
@@ -36,55 +25,6 @@ dependencies = [
  "tauri",
  "tauri-build",
  "windows-sys 0.61.2",
-]
-
-[[package]]
-name = "aclonebat-dissect"
-version = "0.1.0"
-dependencies = [
- "aclonebat-pde",
- "rstar",
- "serde",
-]
-
-[[package]]
-name = "aclonebat-edit"
-version = "0.1.0"
-dependencies = [
- "aclonebat-dissect",
- "aclonebat-pde",
- "serde",
- "thiserror 2.0.21",
-]
-
-[[package]]
-name = "aclonebat-ocr"
-version = "0.1.0"
-dependencies = [
- "aclonebat-dissect",
- "aclonebat-pde",
- "serde",
- "thiserror 2.0.21",
-]
-
-[[package]]
-name = "aclonebat-pde"
-version = "0.1.0"
-dependencies = [
- "aclonebat-cos",
- "lopdf",
- "serde",
- "thiserror 2.0.21",
-]
-
-[[package]]
-name = "aclonebat-render"
-version = "0.1.0"
-dependencies = [
- "aclonebat-pde",
- "image",
- "pdfium-render",
- "thiserror 2.0.21",
 ]
 
 [[package]]

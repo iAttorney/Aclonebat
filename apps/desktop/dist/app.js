@@ -3,7 +3,9 @@
 /*
  * Aclonebat desktop frontend.
  * All document work goes through Tauri v2 commands in src-tauri/src/main.rs.
- * Without Tauri (a plain browser) the same UI runs against synthetic demo data.
+ * The DOM is aclonebat_core::PageDom as JSON: nodes are tagged by `kind`,
+ * text nodes carry `text`, `font` and `size`, and `editable` is false for
+ * content that comes from Form XObjects.
  *
  * Backend commands are async and may complete out of order, so every request
  * that updates the page (DOM, bitmap, undo depth, search) carries a token and
@@ -39,8 +41,6 @@ const el = {
   saveError: document.getElementById("saveError"),
   saveIncrementalBtn: document.getElementById("saveIncrementalBtn"),
   saveCompactBtn: document.getElementById("saveCompactBtn"),
-  paletteBtn: document.getElementById("paletteBtn"),
-  demoBanner: document.getElementById("demoBanner"),
   pageLoading: document.getElementById("pageLoading"),
   stageScroll: document.getElementById("stageScroll"),
   emptyState: document.getElementById("emptyState"),
@@ -68,10 +68,6 @@ const el = {
   jsonView: document.getElementById("jsonView"),
   statusMessage: document.getElementById("statusMessage"),
   docMeta: document.getElementById("docMeta"),
-  paletteBackdrop: document.getElementById("paletteBackdrop"),
-  paletteInput: document.getElementById("paletteInput"),
-  paletteList: document.getElementById("paletteList"),
-  toast: document.getElementById("toast"),
 };
 
 const BASE_PAGE_WIDTH = 760;
@@ -93,10 +89,6 @@ const MAX_OVERLAY_DIM = 2048;
 // A single-line textarea of this length or less always fits its comfort height.
 const SINGLE_LINE_TEXT_MAX = 40;
 const DRAG_THRESHOLD_PX = 2;
-const DEMO_SOURCE_PATH = "C:\\Demo\\quarterly-report.pdf";
-const OVERWRITE_REFUSAL_PREFIX = "Refusing to overwrite the original PDF";
-const TABLE_CELL_ID = /^(.*)\/r\d+c\d+$/;
-const DEFAULT_PAGE_RECT = { x0: 0, y0: 0, x1: 612, y1: 792 };
 const TREE_GROUPS = [
   { kind: "heading", title: "Headings" },
   { kind: "paragraph", title: "Paragraphs" },
@@ -122,8 +114,6 @@ const state = {
   zoom: 1,
   inspectorView: "tree",
   inspectorCollapsed: false,
-  paletteOpen: false,
-  paletteIndex: 0,
   renderedPage: null,
   searchHits: [],
   searchIndex: -1,
@@ -134,9 +124,44 @@ const state = {
   editInFlight: false,
 };
 
-// Tauri v2 IPC. Outside the desktop app this is undefined and demo mode runs.
-const tauriInvoke = window.__TAURI__?.core?.invoke;
-const demoMode = typeof tauriInvoke !== "function";
+const tauriInvoke = window.__TAURI__.core.invoke;
+
+/** Runs a page action; the backend answers with gzip JSON {dom, undo_depth, report}. */
+async function pageCommand(page, action) {
+  const bytes = await tauriInvoke("page", { page, action });
+  const stream = new Blob([bytes]).stream().pipeThrough(new DecompressionStream("gzip"));
+  return new Response(stream).json();
+}
+
+function invokeInspectPage(page, prefetch = false) {
+  return pageCommand(page, { type: "inspect", prefetch });
+}
+
+async function invokeApplyEdits(page, ops, dryRun) {
+  cancelPrefetch();
+  const originalInfo = state.info;
+  const update = await pageCommand(page, { type: "apply", ops, dry_run: dryRun });
+  if (state.info !== originalInfo) throw new Error("The open document changed during the edit.");
+  if (!dryRun) installMutation(page, update);
+  return update.report;
+}
+
+/** RGBA pixels with a trailing little-endian u32 width. A region comes back as ImageData. */
+async function fetchFrame(page, dpi, prefetch = false, region = null) {
+  const bytes = await tauriInvoke("render_page", { page, dpi, prefetch, region });
+  const size = bytes.byteLength - 4;
+  const width = new DataView(bytes).getUint32(size, true);
+  const height = size / (4 * width);
+  if (!width || !Number.isInteger(height) || height <= 0) throw new Error("Invalid display frame");
+  const pixels = new ImageData(new Uint8ClampedArray(bytes, 0, size), width, height);
+  // Form pages can return a full frame even for a region request.
+  if (region && width === region[2] && height === region[3]) return pixels;
+  const frame = document.createElement("canvas");
+  frame.width = width;
+  frame.height = height;
+  frame.getContext("2d").putImageData(pixels, 0, 0);
+  return frame;
+}
 
 // Request tokens: only the latest response of each kind is applied.
 let domRequestSeq = 0;
@@ -144,10 +169,8 @@ let renderRequestSeq = 0;
 
 let searchSeq = 0;
 
-let toastTimer = null;
 let loadingCount = 0;
 let loadingTimer = null;
-let paletteItems = [];
 let dragState = null;
 // Active zoom gesture (CSS transform preview), committed after an idle delay.
 let zoomGesture = null;
@@ -165,133 +188,16 @@ let renderedSearch = { ids: new Set(), activeId: null };
 let searchIdsCache = { hits: null, page: 0, ids: new Set() };
 
 // ---------------------------------------------------------------------------
-// Tauri command wrappers
-// ---------------------------------------------------------------------------
-
-async function invokeOpenPdf(path) {
-  if (demoMode) {
-    return {
-      version: "1.7",
-      page_count: 3,
-      encrypted: false,
-      tagged: false,
-      title: "Quarterly report (demo)",
-      author: "Aclonebat demo",
-    };
-  }
-  return tauriInvoke("open_pdf", { path });
-}
-
-async function pageCommand(command, args) {
-  const bytes = await tauriInvoke(command, args);
-  const stream = new Blob([bytes]).stream().pipeThrough(new DecompressionStream("gzip"));
-  return new Response(stream).json();
-}
-
-function demoUpdate(page, report = null) {
-  return { dom: cloneDemoDom(page), undo_depth: getDemoUndoStack(page).length, report };
-}
-
-async function invokeInspectPage(page, prefetch = false) {
-  return demoMode ? demoUpdate(page) : pageCommand("inspect_page", { page, prefetch });
-}
-
-async function invokeApplyEdits(page, ops, dryRun) {
-  cancelPrefetch();
-  const originalInfo = state.info;
-  const update = demoMode ? demoUpdate(page, applyDemoEdits(page, ops, dryRun))
-    : await pageCommand("apply_edits", { page, ops, dryRun });
-  if (state.info !== originalInfo) throw new Error("The open document changed during the edit.");
-  if (!dryRun) installMutation(page, update);
-  return update.report;
-}
-
-async function fetchFrame(page, dpi, prefetch = false, region = null) {
-  if (demoMode) return renderDemoPage(page, dpi);
-  const bytes = await tauriInvoke("render_page", { page, dpi, prefetch, region });
-  const size = bytes.byteLength - 4;
-  const width = new DataView(bytes).getUint32(size, true);
-  const height = size / (4 * width);
-  if (!width || !Number.isInteger(height) || height <= 0) throw new Error("Invalid display frame");
-  const pixels = new ImageData(new Uint8ClampedArray(bytes, 0, size), width, height);
-  // Form pages can return a full frame even for a region request.
-  if (region && width === region[2] && height === region[3]) return pixels;
-  const frame = document.createElement("canvas");
-  frame.width = width;
-  frame.height = height;
-  frame.getContext("2d").putImageData(pixels, 0, 0);
-  return frame;
-}
-
-async function invokeSavePdf(outputPath, compact) {
-  if (demoMode) {
-    throw new Error("Demo mode: saving is disabled. Open the Tauri desktop app to save a real PDF.");
-  }
-  return tauriInvoke("save_pdf", { outputPath, compact });
-}
-
-async function invokeUndoPage(page) {
-  cancelPrefetch();
-  if (demoMode) {
-    undoDemoPage(page);
-    return demoUpdate(page);
-  }
-  return pageCommand("undo_page", { page });
-}
-
-async function invokeSearchPdf(query) {
-  if (demoMode) {
-    return searchDemoPdf(query);
-  }
-  return tauriInvoke("search_pdf", { query });
-}
-
-async function invokePickPdfFile() {
-  if (demoMode) {
-    return null;
-  }
-  return tauriInvoke("pick_pdf_file");
-}
-
-// ---------------------------------------------------------------------------
 // Rectangles, page geometry, and node helpers
 // ---------------------------------------------------------------------------
-
-// Rust serializes Rect as { x0, y0, x1, y1 }. Accept the [x0, y0, x1, y1]
-// array shape too, so the overlay math works with either representation.
-function normalizeRect(rect) {
-  if (Array.isArray(rect)) {
-    return {
-      x0: Number(rect[0] ?? DEFAULT_PAGE_RECT.x0),
-      y0: Number(rect[1] ?? DEFAULT_PAGE_RECT.y0),
-      x1: Number(rect[2] ?? DEFAULT_PAGE_RECT.x1),
-      y1: Number(rect[3] ?? DEFAULT_PAGE_RECT.y1),
-    };
-  }
-  if (rect && typeof rect === "object") {
-    return {
-      x0: Number(rect.x0 ?? DEFAULT_PAGE_RECT.x0),
-      y0: Number(rect.y0 ?? DEFAULT_PAGE_RECT.y0),
-      x1: Number(rect.x1 ?? DEFAULT_PAGE_RECT.x1),
-      y1: Number(rect.y1 ?? DEFAULT_PAGE_RECT.y1),
-    };
-  }
-  return { ...DEFAULT_PAGE_RECT };
-}
-
-function normalizeRotation(value) {
-  const quarter = Math.round(Number(value ?? 0) / 90);
-  if (!Number.isFinite(quarter)) return 0;
-  return (((quarter * 90) % 360) + 360) % 360;
-}
 
 // The displayed page is the view_box (crop box) rotated clockwise by
 // `rotation`, matching how PDFium rasterizes it.
 function pageGeometry(dom) {
-  const box = normalizeRect(dom?.view_box ?? dom?.media_box);
-  const width = box.x1 - box.x0 > 0 ? box.x1 - box.x0 : 612;
-  const height = box.y1 - box.y0 > 0 ? box.y1 - box.y0 : 792;
-  const rotation = normalizeRotation(dom?.rotation);
+  const box = dom?.view_box ?? { x0: 0, y0: 0, x1: 612, y1: 792 };
+  const width = box.x1 - box.x0;
+  const height = box.y1 - box.y0;
+  const rotation = dom?.rotation ?? 0;
   const quarterTurn = rotation === 90 || rotation === 270;
   return {
     box,
@@ -337,8 +243,7 @@ function displayDeltaToPdf(geo, du, dv) {
   return { dx: fu * geo.width, dy: -fv * geo.height };
 }
 
-function displayBox(bbox, geo) {
-  const bb = normalizeRect(bbox);
+function displayBox(bb, geo) {
   const a = pdfPointToDisplay(geo, bb.x0, bb.y0);
   const b = pdfPointToDisplay(geo, bb.x1, bb.y1);
   const left = clamp01(Math.min(a.u, b.u));
@@ -369,38 +274,28 @@ function formatNumber(value) {
   return Number.isFinite(n) ? String(Math.round(n * 10) / 10) : "0";
 }
 
-function formatRect(rect) {
-  const r = normalizeRect(rect);
+function formatRect(r) {
   return `${formatNumber(r.x0)}, ${formatNumber(r.y0)} to ${formatNumber(r.x1)}, ${formatNumber(r.y1)}`;
-}
-
-function nodeKind(node) {
-  return String(node?.kind ?? "paragraph").toLowerCase();
-}
-
-function getNodes() {
-  return Array.isArray(state.dom?.nodes) ? state.dom.nodes : [];
 }
 
 function findNode(id) {
   return id ? state.nodeById.get(id) ?? null : null;
 }
 
+// Cell ids are "<table id>/<cell>".
 function tableIdForCell(cellId) {
-  const match = TABLE_CELL_ID.exec(String(cellId));
-  return match ? match[1] : null;
+  return findNode(cellId)?.kind === "table_cell" ? cellId.slice(0, cellId.lastIndexOf("/")) : null;
 }
 
 // Nodes without content-stream operators (e.g. text from Form XObjects)
 // are shown but cannot be edited or moved.
 function isReadOnlyNode(node) {
-  return node?.editable === false || node?.source_op_indices?.length === 0;
+  return !node?.editable;
 }
 
 function nodeCapabilities(node) {
-  const kind = nodeKind(node);
+  const kind = node?.kind;
   const readOnly = isReadOnlyNode(node);
-  const noTextKind = !["paragraph", "heading", "list_item", "table_cell"].includes(kind);
   let note = "";
   if (readOnly) {
     note = "Read-only: this content comes from a Form XObject, so it cannot be edited or moved yet.";
@@ -412,25 +307,20 @@ function nodeCapabilities(node) {
     note = "Images have no editable text. Drag them in Move mode (M).";
   }
   return {
-    canEditText: Boolean(node) && !readOnly && !noTextKind && typeof node.text === "string",
+    canEditText: !readOnly && typeof node?.text === "string",
     canMove: Boolean(node) && !readOnly,
     note,
   };
 }
 
 function fontStyleLabel(node) {
-  const style = node?.style;
-  if (!style) return "No text style";
-  const name = style.font_name ?? style.fontName ?? "";
-  const size = style.font_size ?? style.fontSize;
-  const sizeLabel = size === undefined || size === null ? "" : `${formatNumber(size)} pt`;
-  return [name, sizeLabel].filter(Boolean).join(" ") || "Text";
+  return `${node.font} ${formatNumber(node.size)} pt`;
 }
 
 function nodePreview(node) {
   const text = String(node?.text ?? "").replace(/\s+/g, " ").trim();
   if (text) return text;
-  const kind = nodeKind(node);
+  const kind = node.kind;
   if (kind === "image") return "Image region, no text";
   if (kind === "graphic") return "Vector graphic, no text";
   return "No text";
@@ -453,17 +343,6 @@ function showError(error, context) {
   const message = errorMessage(error);
   const full = context ? `${context}: ${message}` : message;
   setStatus(full, "error");
-  showToast(full, "error");
-}
-
-function showToast(message, tone = "info") {
-  el.toast.textContent = message;
-  el.toast.dataset.tone = tone;
-  el.toast.hidden = false;
-  window.clearTimeout(toastTimer);
-  toastTimer = window.setTimeout(() => {
-    el.toast.hidden = true;
-  }, 4200);
 }
 
 // Shows the loading pill only if work takes longer than LOADING_DELAY_MS, so
@@ -494,11 +373,11 @@ function beginLoading() {
 function setDom(dom) {
   state.dom = dom;
   state.domRevision += 1;
-  state.nodeById = new Map(getNodes().map((node) => [node.id, node]));
+  state.nodeById = new Map(state.dom.nodes.map((node) => [node.id, node]));
 }
 
 // Keep at most two decoded pages, including the current one. Only the
-// modified page loses its raster. Demo data can be replaced by the test host.
+// modified page loses its raster.
 const pages = new Map();
 
 function rememberPage(page, update) {
@@ -521,7 +400,7 @@ function changedRegion(previous, dom) {
   let left = width, top = height, right = 0, bottom = 0;
   function include(node) {
     const box = displayBox(node.bbox, geo);
-    const pad = Math.ceil((node.style?.font_size || 4) * width / geo.displayWidth) + 4;
+    const pad = Math.ceil((node.size || 4) * width / geo.displayWidth) + 4;
     left = Math.min(left, Math.floor(box.left * width) - pad);
     top = Math.min(top, Math.floor(box.top * height) - pad);
     right = Math.max(right, Math.ceil((box.left + box.width) * width) + pad);
@@ -559,7 +438,7 @@ function changedRegion(previous, dom) {
 function installMutation(page, update) {
   cancelPrefetch();
   const previous = pages.get(page);
-  if (!demoMode && previous?.frame && page === state.page && previous.dpi === computeRenderDpi()) {
+  if (previous?.frame && page === state.page && previous.dpi === computeRenderDpi()) {
     const region = changedRegion(previous, update.dom);
     if (region?.length) {
       update.patch = { region, frame: previous.frame, dpi: previous.dpi };
@@ -578,7 +457,7 @@ function installMutation(page, update) {
 async function reloadDom(page) {
   cancelPrefetch();
   const token = ++domRequestSeq;
-  const cached = !demoMode && pages.get(page);
+  const cached = pages.get(page);
   const update = cached || await invokeInspectPage(page);
   if (token !== domRequestSeq || page !== state.page) return false;
   rememberPage(page, update);
@@ -589,12 +468,12 @@ async function reloadDom(page) {
 async function loadDocument(path) {
   const endLoading = beginLoading();
   try {
-    const info = await invokeOpenPdf(path);
+    const info = await tauriInvoke("open_pdf", { path });
     cancelPrefetch();
     pages.clear();
     state.info = info;
     state.sourcePath = path;
-    state.totalPages = getTotalPages(info);
+    state.totalPages = info.page_count;
     state.page = 1;
     state.undoDepth = 0;
     collapsedTables.clear();
@@ -604,11 +483,7 @@ async function loadDocument(path) {
     updateDocMeta();
     const loaded = await loadCurrentPage();
     if (!loaded) return;
-    if (demoMode) {
-      setStatus("Demo document loaded. Outside Tauri, PDF commands use synthetic data.", "info");
-    } else {
-      setStatus(`Opened ${path}. Click text to edit it.`, "success");
-    }
+    setStatus(`Opened ${path}. Click text to edit it.`, "success");
   } catch (error) {
     // Keep any previously opened document: a failed open does not replace
     // the session held by the backend either.
@@ -617,11 +492,6 @@ async function loadDocument(path) {
     endLoading();
     updateTopBar();
   }
-}
-
-function getTotalPages(info) {
-  const count = Number(info?.page_count ?? info?.pageCount ?? 0);
-  return Number.isFinite(count) && count > 0 ? Math.floor(count) : 1;
 }
 
 async function loadCurrentPage() {
@@ -733,7 +603,7 @@ function cancelPrefetch() {
 }
 
 function scheduleNextPagePrefetch(currentPage) {
-  if (demoMode || currentPage !== state.page || currentPage >= state.totalPages) return;
+  if (currentPage !== state.page || currentPage >= state.totalPages) return;
   cancelPrefetch();
   const page = currentPage + 1;
   const ticket = prefetchGeneration;
@@ -809,11 +679,11 @@ function buildOverlays() {
   setHover(null);
   overlayById.clear();
   const geo = pageGeometry(state.dom);
-  for (const node of getNodes()) {
+  for (const node of state.dom.nodes) {
     const box = displayBox(node.bbox, geo);
     if (!box.width || !box.height) continue;
     overlayById.set(node.id, {
-      ...box, node, kind: nodeKind(node), area: box.width * box.height,
+      ...box, node, kind: node.kind, area: box.width * box.height,
     });
   }
   hitBoxes = Array.from(overlayById.values()).sort((a, b) => a.area - b.area);
@@ -1121,7 +991,7 @@ function positionToolbar(box, layout) {
 
 function writeEditorLayout(box, layout) {
   positionToolbar(box, layout);
-  const size = box.node.style?.font_size ?? box.node.style?.fontSize;
+  const size = box.node.size;
   const geo = pageGeometry(state.dom);
   const scale = overlayWidth / geo.displayWidth;
   const sideways = geo.rotation === 90 || geo.rotation === 270;
@@ -1299,7 +1169,6 @@ async function moveNode(drag) {
       `${moved}. Save to write the PDF file.${renderNote}${warningNote}`,
       renderResult !== "failed" && warnings.length === 0 ? "success" : "error"
     );
-    showToast(`${moved}. Save to write the PDF file.`, "success");
   } catch (error) {
     showError(error, "Move failed");
   } finally {
@@ -1329,8 +1198,6 @@ async function runEdit(dryRun) {
       op: "replace_text",
       node_id: nodeId,
       text: el.editTextarea.value,
-      // Auto expands the box, masking overflow against the original bounds.
-      overflow: dryRun ? "warn" : "auto",
     },
   ];
 
@@ -1370,11 +1237,7 @@ async function runEdit(dryRun) {
         : `Applied ${applied} edit(s) to ${nodeId}. Save to write the PDF file.`,
       renderResult === "failed" ? "error" : "success"
     );
-    if (warnings.length) {
-      showToast(warnings.map((warning) => warning.message).join(" "), "error");
-    } else {
-      showToast(`Applied to ${nodeId}. Save to write the PDF file.`, "success");
-    }
+    if (warnings.length) setStatus(warnings.map((warning) => warning.message).join(" "), "error");
   } catch (error) {
     showError(error, dryRun ? "Dry-run failed" : "Apply failed");
   } finally {
@@ -1432,7 +1295,8 @@ async function undoCurrentPage() {
   updateTopBar();
   try {
     const originalInfo = state.info;
-    const update = await invokeUndoPage(page);
+    cancelPrefetch();
+    const update = await pageCommand(page, { type: "undo" });
     if (originalInfo !== state.info) return;
     const current = token === domRequestSeq && page === state.page;
     if (current) {
@@ -1451,16 +1315,8 @@ async function undoCurrentPage() {
         : `Undid the last edit on page ${page}.`,
       renderResult === "failed" ? "error" : "success"
     );
-    showToast(`Undid the last edit on page ${page}.`, "success");
   } catch (error) {
-    const message = errorMessage(error);
-    if (/undo|empty|nothing/i.test(message)) {
-      setStatus("Nothing to undo on this page.", "info");
-      showToast("Nothing to undo on this page.", "info");
-      state.undoDepth = 0;
-    } else {
-      showError(error, "Undo failed");
-    }
+    showError(error, "Undo failed");
   } finally {
     state.undoInFlight = false;
     updateTopBar();
@@ -1470,18 +1326,6 @@ async function undoCurrentPage() {
 // ---------------------------------------------------------------------------
 // Search
 // ---------------------------------------------------------------------------
-
-function normalizeSearchHits(rawHits) {
-  if (!Array.isArray(rawHits)) return [];
-  return rawHits
-    .map((hit) => ({
-      page_number: Number(hit?.page_number ?? hit?.pageNumber ?? hit?.page ?? 0),
-      node_id: String(hit?.node_id ?? hit?.nodeId ?? ""),
-      bbox: hit?.bbox ?? null,
-      snippet: String(hit?.snippet ?? hit?.text ?? ""),
-    }))
-    .filter((hit) => hit.page_number > 0 && hit.node_id);
-}
 
 function currentSearchHit() {
   return state.searchIndex >= 0 ? state.searchHits[state.searchIndex] ?? null : null;
@@ -1590,9 +1434,9 @@ async function runSearch() {
   const token = ++searchSeq;
   el.searchBtn.disabled = true;
   try {
-    const rawHits = await invokeSearchPdf(query);
+    const hits = await tauriInvoke("search_pdf", { query });
     if (token !== searchSeq) return;
-    state.searchHits = normalizeSearchHits(rawHits);
+    state.searchHits = hits;
     state.searchQuery = query;
     state.searchIndex = state.searchHits.length > 0 ? 0 : -1;
     updateSearchControls();
@@ -1600,7 +1444,6 @@ async function runSearch() {
     if (state.searchHits.length === 0) {
       syncSearchHighlights();
       setStatus(`No matches for "${query}" in this document.`, "info");
-      showToast(`No matches for "${query}".`, "info");
       return;
     }
 
@@ -1631,18 +1474,9 @@ function focusSearch() {
 // ---------------------------------------------------------------------------
 
 async function browseForPdf() {
-  if (demoMode) {
-    setStatus(
-      "Browse… is available in the desktop app. In this browser demo, type a PDF path and press Open.",
-      "info"
-    );
-    el.pdfPathInput.focus();
-    el.pdfPathInput.select();
-    return;
-  }
   try {
     setStatus("Opening file dialog…", "info");
-    const picked = await invokePickPdfFile();
+    const picked = await tauriInvoke("pick_pdf_file");
     if (!picked) {
       setStatus("No file selected.", "info");
       return;
@@ -1665,7 +1499,7 @@ function buildInspector() {
   } else {
     const pageNumber = state.dom.page_number ?? state.page;
     const geo = pageGeometry(state.dom);
-    el.nodeCountLabel.textContent = `${getNodes().length} node(s) on page ${pageNumber}`;
+    el.nodeCountLabel.textContent = `${state.dom.nodes.length} node(s) on page ${pageNumber}`;
     el.inspectorMeta.textContent = `view_box ${formatRect(geo.box)}, rotation ${geo.rotation}°`;
   }
 
@@ -1693,7 +1527,7 @@ function buildTreeView() {
     el.treeView.replaceChildren(treeEmptyMessage("Open a PDF to inspect its Semantic DOM."));
     return;
   }
-  const nodes = getNodes();
+  const nodes = state.dom.nodes;
   if (nodes.length === 0) {
     el.treeView.replaceChildren(treeEmptyMessage("This page has no Semantic DOM nodes."));
     return;
@@ -1703,10 +1537,10 @@ function buildTreeView() {
   const cellsByTable = new Map();
   const otherNodes = [];
   for (const node of nodes) {
-    const kind = nodeKind(node);
+    const kind = node.kind;
     if (kind === "table_cell") {
       const tableId = tableIdForCell(node.id);
-      if (tableId && nodeKind(findNode(tableId)) === "table") {
+      if (findNode(tableId)?.kind === "table") {
         if (!cellsByTable.has(tableId)) cellsByTable.set(tableId, []);
         cellsByTable.get(tableId).push(node);
         continue;
@@ -1792,7 +1626,7 @@ function buildTableTree(table, cells) {
 }
 
 function buildTreeRow(node, previewOverride) {
-  const kind = nodeKind(node);
+  const kind = node.kind;
   const row = document.createElement("button");
   row.type = "button";
   row.className = "tree-row";
@@ -2031,21 +1865,11 @@ function updateDocMeta() {
 // ---------------------------------------------------------------------------
 
 function suggestedOutputPath() {
-  const source = state.sourcePath || DEMO_SOURCE_PATH;
+  const source = state.sourcePath;
   if (/\.pdf$/i.test(source)) {
     return source.replace(/\.pdf$/i, "-edited.pdf");
   }
   return `${source}-edited.pdf`;
-}
-
-// Windows paths compare case-insensitively and accept either slash.
-function normalizePathForCompare(path) {
-  return String(path).trim().replace(/\//g, "\\").replace(/\\+$/, "").toLowerCase();
-}
-
-function isSourcePath(path) {
-  return Boolean(state.sourcePath) &&
-    normalizePathForCompare(path) === normalizePathForCompare(state.sourcePath);
 }
 
 function showSaveError(message) {
@@ -2083,24 +1907,6 @@ function toggleSaveMenu() {
   }
 }
 
-// Output path prompt step: the save menu asks for the destination first,
-// then the chosen Incremental or Compact button performs the save.
-function promptForSave(compact) {
-  if (!state.info) {
-    setStatus("Open a PDF before saving.", "error");
-    return;
-  }
-  openSaveMenu();
-  el.savePathInput.focus();
-  el.savePathInput.select();
-  setStatus(
-    compact
-      ? "Compact save: confirm the output path, then choose Save compact."
-      : "Incremental save: confirm the output path, then choose Save incremental.",
-    "info"
-  );
-}
-
 async function saveWithMode(compact) {
   const outputPath = el.savePathInput.value.trim();
   hideSaveError();
@@ -2110,228 +1916,22 @@ async function saveWithMode(compact) {
     el.savePathInput.focus();
     return;
   }
-  if (isSourcePath(outputPath)) {
-    const message = `${OVERWRITE_REFUSAL_PREFIX}. Choose a different output path; the source file is never overwritten.`;
-    showSaveError(message);
-    setStatus(message, "error");
-    el.savePathInput.focus();
-    el.savePathInput.select();
-    return;
-  }
 
   el.saveIncrementalBtn.disabled = true;
   el.saveCompactBtn.disabled = true;
   try {
-    await invokeSavePdf(outputPath, compact);
+    await tauriInvoke("save_pdf", { outputPath, mode: compact ? "compact" : "incremental" });
     closeSaveMenu();
     const modeLabel = compact ? "compact" : "incremental";
     setStatus(`Saved ${modeLabel} PDF to ${outputPath}.`, "success");
-    showToast(`Saved ${modeLabel} PDF to ${outputPath}`, "success");
   } catch (error) {
-    const message = errorMessage(error);
-    showSaveError(
-      message.startsWith(OVERWRITE_REFUSAL_PREFIX)
-        ? `${message} Choose a different output path.`
-        : `Save failed: ${message}`
-    );
+    showSaveError(`Save failed: ${errorMessage(error)}`);
     showError(error, "Save failed");
     el.savePathInput.focus();
   } finally {
     el.saveIncrementalBtn.disabled = false;
     el.saveCompactBtn.disabled = false;
   }
-}
-
-// ---------------------------------------------------------------------------
-// Command palette (Ctrl+K)
-// ---------------------------------------------------------------------------
-
-function getPaletteActions() {
-  return [
-    {
-      id: "open",
-      label: "Open PDF",
-      hint: "Local path",
-      run: () => {
-        el.pdfPathInput.focus();
-        el.pdfPathInput.select();
-      },
-    },
-    {
-      id: "browse",
-      label: "Browse for PDF…",
-      hint: "File dialog",
-      run: browseForPdf,
-    },
-    {
-      id: "search",
-      label: "Search document",
-      hint: "Ctrl+F",
-      run: focusSearch,
-    },
-    {
-      id: "undo",
-      label: "Undo last edit on this page",
-      hint: "Ctrl+Z",
-      run: undoCurrentPage,
-    },
-    {
-      id: "toggle-xray",
-      label: "Toggle Direct Edit / X-Ray overlay",
-      hint: "X",
-      run: toggleXray,
-    },
-    {
-      id: "toggle-move",
-      label: "Toggle Move Mode",
-      hint: "M",
-      run: toggleMoveMode,
-    },
-    {
-      id: "zoom-in",
-      label: "Zoom in",
-      hint: "+10%",
-      run: () => stepZoom(1),
-    },
-    {
-      id: "zoom-out",
-      label: "Zoom out",
-      hint: "-10%",
-      run: () => stepZoom(-1),
-    },
-    {
-      id: "zoom-reset",
-      label: "Reset zoom to 100%",
-      hint: "100%",
-      run: () => requestZoom(1, null),
-    },
-    {
-      id: "save-incremental",
-      label: "Save incremental",
-      hint: "Prompt for output path",
-      run: () => promptForSave(false),
-    },
-    {
-      id: "save-compact",
-      label: "Save compact",
-      hint: "Prompt for output path",
-      run: () => promptForSave(true),
-    },
-    {
-      id: "next-page",
-      label: "Next page",
-      hint: "Forward",
-      run: () => goToPage(state.page + 1),
-    },
-    {
-      id: "prev-page",
-      label: "Previous page",
-      hint: "Back",
-      run: () => goToPage(state.page - 1),
-    },
-  ];
-}
-
-function openPalette() {
-  state.paletteOpen = true;
-  state.paletteIndex = 0;
-  el.paletteBackdrop.hidden = false;
-  el.paletteInput.value = "";
-  renderPalette("");
-  el.paletteInput.focus();
-}
-
-function closePalette() {
-  state.paletteOpen = false;
-  el.paletteBackdrop.hidden = true;
-  el.paletteBtn.focus();
-}
-
-function togglePalette() {
-  if (state.paletteOpen) {
-    closePalette();
-  } else {
-    openPalette();
-  }
-}
-
-function renderPalette(filterText) {
-  const needle = filterText.trim().toLowerCase();
-  const actions = getPaletteActions();
-  paletteItems =
-    needle.length === 0
-      ? actions
-      : actions.filter((action) =>
-          `${action.label} ${action.hint}`.toLowerCase().includes(needle)
-        );
-
-  if (state.paletteIndex >= paletteItems.length) {
-    state.paletteIndex = 0;
-  }
-
-  el.paletteList.replaceChildren();
-  if (paletteItems.length === 0) {
-    const empty = document.createElement("div");
-    empty.className = "palette-empty";
-    empty.textContent = "No matching commands.";
-    el.paletteList.append(empty);
-    return;
-  }
-
-  paletteItems.forEach((action, index) => {
-    const item = document.createElement("button");
-    item.type = "button";
-    item.className = "palette-item";
-    item.dataset.index = String(index);
-    item.setAttribute("role", "option");
-    item.setAttribute("aria-selected", String(index === state.paletteIndex));
-    if (index === state.paletteIndex) {
-      item.classList.add("palette-item--active");
-    }
-
-    const label = document.createElement("span");
-    label.className = "palette-item-label";
-    label.textContent = action.label;
-
-    const hint = document.createElement("span");
-    hint.className = "palette-item-hint";
-    hint.textContent = action.hint;
-
-    item.append(label, hint);
-    item.addEventListener("click", (event) => {
-      event.stopPropagation();
-      runPaletteAction(action);
-    });
-    item.addEventListener("mouseenter", () => {
-      state.paletteIndex = index;
-      updatePaletteActive();
-    });
-    el.paletteList.append(item);
-  });
-}
-
-function updatePaletteActive() {
-  el.paletteList.querySelectorAll(".palette-item").forEach((item) => {
-    const index = Number(item.dataset.index ?? -1);
-    const isActive = index === state.paletteIndex;
-    item.classList.toggle("palette-item--active", isActive);
-    item.setAttribute("aria-selected", String(isActive));
-    if (isActive) {
-      item.scrollIntoView({ block: "nearest" });
-    }
-  });
-}
-
-function runPaletteAction(action) {
-  closePalette();
-  action.run();
-}
-
-function movePaletteSelection(delta) {
-  if (paletteItems.length === 0) return;
-  state.paletteIndex =
-    (state.paletteIndex + delta + paletteItems.length) % paletteItems.length;
-  updatePaletteActive();
 }
 
 // ---------------------------------------------------------------------------
@@ -2349,7 +1949,7 @@ function isEditableTarget(target) {
   );
 }
 
-// Single-letter shortcuts: no modifiers, not while typing or in the palette.
+// Single-letter shortcuts: no modifiers, not while typing.
 function isPlainLetterShortcut(event, letter) {
   return (
     event.key.toLowerCase() === letter &&
@@ -2357,7 +1957,6 @@ function isPlainLetterShortcut(event, letter) {
     !event.altKey &&
     !event.metaKey &&
     !event.repeat &&
-    !state.paletteOpen &&
     !isEditableTarget(event.target)
   );
 }
@@ -2368,12 +1967,6 @@ function onGlobalKeyDown(event) {
     runEdit(false);
     return;
   }
-  if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === "k") {
-    event.preventDefault();
-    togglePalette();
-    return;
-  }
-
   if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === "f") {
     event.preventDefault();
     focusSearch();
@@ -2405,8 +1998,6 @@ function onGlobalKeyDown(event) {
   if (event.key === "Escape") {
     if (dragState) {
       cancelBoxDrag();
-    } else if (state.paletteOpen) {
-      closePalette();
     } else if (!el.saveMenu.hidden) {
       closeSaveMenu();
       el.saveBtn.focus();
@@ -2419,379 +2010,18 @@ function onGlobalKeyDown(event) {
   }
 }
 
-function onPaletteInputKeyDown(event) {
-  if (event.key === "ArrowDown") {
-    event.preventDefault();
-    movePaletteSelection(1);
-  } else if (event.key === "ArrowUp") {
-    event.preventDefault();
-    movePaletteSelection(-1);
-  } else if (event.key === "Enter") {
-    event.preventDefault();
-    const action = paletteItems[state.paletteIndex];
-    if (action) runPaletteAction(action);
-  }
-}
-
-// ---------------------------------------------------------------------------
-// Demo data (plain browser fallback only)
-// ---------------------------------------------------------------------------
-
-const demoDomByPage = new Map();
-const demoUndoStacks = new Map();
-
-function getDemoDom(page) {
-  if (!demoDomByPage.has(page)) {
-    demoDomByPage.set(page, createDemoDom(page));
-  }
-  return demoDomByPage.get(page);
-}
-
-function cloneDemoDom(page) {
-  return JSON.parse(JSON.stringify(getDemoDom(page)));
-}
-
-function createDemoDom(pageNumber) {
-  const style = (fontName, fontSize) => ({ font_name: fontName, font_size: fontSize });
-  const prefix = `p${pageNumber}`;
-  const pageBox = { x0: 0, y0: 0, x1: 612, y1: 792 };
-  const nodes = [
-    {
-      id: `${prefix}/h0`,
-      kind: "heading",
-      bbox: { x0: 72, y0: 700, x1: 360, y1: 723 },
-      text: `Quarterly report, page ${pageNumber}`,
-      style: style("Helvetica-Bold", 20),
-      source_op_indices: [0],
-    },
-    {
-      id: `${prefix}/p1`,
-      kind: "paragraph",
-      bbox: { x0: 72, y0: 656, x1: 520, y1: 690 },
-      text: "Revenue grew steadily this quarter, driven by repeat customers and a shorter checkout flow.",
-      style: style("Helvetica", 12),
-      source_op_indices: [1, 2],
-    },
-    {
-      id: `${prefix}/p2`,
-      kind: "paragraph",
-      bbox: { x0: 72, y0: 606, x1: 486, y1: 640 },
-      text: "Costs stayed flat while support response times improved across every region.",
-      style: style("Helvetica", 12),
-      source_op_indices: [3, 4],
-    },
-    {
-      id: `${prefix}/li3`,
-      kind: "list_item",
-      bbox: { x0: 84, y0: 578, x1: 400, y1: 592 },
-      text: "• Repeat purchases rose 12% year over year.",
-      style: style("Helvetica", 12),
-      source_op_indices: [5],
-    },
-    {
-      id: `${prefix}/li4`,
-      kind: "list_item",
-      bbox: { x0: 84, y0: 560, x1: 400, y1: 574 },
-      text: "• Average checkout time fell to 48 seconds.",
-      style: style("Helvetica", 12),
-      source_op_indices: [6],
-    },
-    {
-      id: `${prefix}/img5`,
-      kind: "image",
-      bbox: { x0: 72, y0: 420, x1: 292, y1: 540 },
-      text: null,
-      style: null,
-      source_op_indices: [7],
-    },
-    {
-      id: `${prefix}/g6`,
-      kind: "graphic",
-      bbox: { x0: 320, y0: 420, x1: 540, y1: 540 },
-      text: null,
-      style: null,
-      source_op_indices: [8, 9, 10],
-    },
-  ];
-
-  // A 3 x 3 table; its cells follow the table node, ids `${tableId}/r{row}c{col}`.
-  const tableId = `${prefix}/t7`;
-  const tableBox = { x0: 72, y0: 300, x1: 540, y1: 390 };
-  const rows = [
-    ["Region", "Q1", "Q2"],
-    ["North", "1.2M", "1.4M"],
-    ["South", "0.9M", "1.1M"],
-  ];
-  const cellWidth = (tableBox.x1 - tableBox.x0) / 3;
-  const cellHeight = (tableBox.y1 - tableBox.y0) / 3;
-  const cells = [];
-  rows.forEach((cols, row) => {
-    cols.forEach((text, col) => {
-      cells.push({
-        id: `${tableId}/r${row}c${col}`,
-        kind: "table_cell",
-        bbox: {
-          x0: tableBox.x0 + col * cellWidth,
-          y0: tableBox.y1 - (row + 1) * cellHeight,
-          x1: tableBox.x0 + (col + 1) * cellWidth,
-          y1: tableBox.y1 - row * cellHeight,
-        },
-        text,
-        style: style(row === 0 ? "Helvetica-Bold" : "Helvetica", 11),
-        source_op_indices: [20 + row * 3 + col],
-      });
-    });
-  });
-  nodes.push(
-    {
-      id: tableId,
-      kind: "table",
-      bbox: tableBox,
-      text: null,
-      style: null,
-      source_op_indices: cells.flatMap((cell) => cell.source_op_indices),
-    },
-    ...cells,
-    {
-      id: `${prefix}/p8`,
-      kind: "paragraph",
-      bbox: { x0: 72, y0: 240, x1: 512, y1: 274 },
-      text: "The editable text in this block comes from the synthetic Semantic DOM, not from a real file.",
-      style: style("Helvetica", 12),
-      source_op_indices: [11, 12],
-    },
-    {
-      id: `${prefix}/p9`,
-      kind: "paragraph",
-      bbox: { x0: 72, y0: 40, x1: 400, y1: 54 },
-      text: "Confidential: prepared by Finance (footer from a Form XObject, read-only).",
-      style: style("Helvetica-Oblique", 9),
-      source_op_indices: [],
-    }
-  );
-
-  return {
-    page_number: pageNumber,
-    media_box: pageBox,
-    view_box: pageBox,
-    rotation: 0,
-    nodes,
-  };
-}
-
-function getDemoUndoStack(page) {
-  if (!demoUndoStacks.has(page)) {
-    demoUndoStacks.set(page, []);
-  }
-  return demoUndoStacks.get(page);
-}
-
-function undoDemoPage(page) {
-  const previous = getDemoUndoStack(page).pop();
-  if (!previous) {
-    throw new Error("Nothing to undo on this page (empty undo stack).");
-  }
-  demoDomByPage.set(page, previous);
-  return cloneDemoDom(page);
-}
-
-function searchDemoPdf(query) {
-  const needle = String(query).toLowerCase();
-  const total = state.totalPages || getTotalPages(state.info) || 3;
-  const hits = [];
-  for (let page = 1; page <= total; page += 1) {
-    for (const node of getDemoDom(page).nodes) {
-      if (node.text && String(node.text).toLowerCase().includes(needle)) {
-        hits.push({
-          page_number: page,
-          node_id: node.id,
-          bbox: node.bbox,
-          snippet: String(node.text),
-        });
-      }
-    }
-  }
-  return hits;
-}
-
-function applyDemoEdits(page, ops, dryRun) {
-  const dom = getDemoDom(page);
-  const warnings = [];
-  let snapshotPushed = false;
-
-  const snapshotOnce = () => {
-    if (snapshotPushed || dryRun) return;
-    getDemoUndoStack(page).push(JSON.parse(JSON.stringify(dom)));
-    snapshotPushed = true;
-  };
-  const findEditable = (nodeId) => {
-    const node = dom.nodes.find((candidate) => candidate.id === nodeId);
-    if (!node) throw new Error(`node not found: ${nodeId}`);
-    if (isReadOnlyNode(node)) throw new Error(`node ${nodeId} is read-only (no content-stream operators)`);
-    return node;
-  };
-
-  for (const op of ops) {
-    if (op.op === "move_node") {
-      const node = findEditable(op.node_id);
-      const dx = Number(op.dx ?? 0);
-      const dy = Number(op.dy ?? 0);
-      if (dryRun) continue;
-      snapshotOnce();
-      // Moving a table moves its cells with it.
-      const childPrefix = `${node.id}/`;
-      for (const target of dom.nodes) {
-        if (target === node || (nodeKind(node) === "table" && target.id.startsWith(childPrefix))) {
-          const bb = normalizeRect(target.bbox);
-          target.bbox = { x0: bb.x0 + dx, y0: bb.y0 + dy, x1: bb.x1 + dx, y1: bb.y1 + dy };
-        }
-      }
-      continue;
-    }
-
-    if (op.op !== "replace_text") {
-      throw new Error(`Demo mode supports replace_text and move_node only, got ${op.op}`);
-    }
-    const node = findEditable(op.node_id);
-    if (typeof node.text !== "string") {
-      throw new Error(`node ${op.node_id} (${nodeKind(node)}) has no text to replace`);
-    }
-    if (String(op.text).length > Math.max(node.text.length * 2, 32)) {
-      warnings.push({
-        node_id: op.node_id,
-        message: "replacement text is significantly longer than original; verify layout overflow",
-      });
-    }
-    if (!dryRun) {
-      snapshotOnce();
-      node.text = op.text;
-    }
-  }
-
-  return { applied: ops.length, dry_run: dryRun, warnings };
-}
-
-function renderDemoPage(page, dpi) {
-  const dom = getDemoDom(page);
-  const geo = pageGeometry(dom);
-  const scale = Math.max(0.5, Number(dpi) / 72 || 2);
-  const width = Math.round(geo.width * scale);
-  const height = Math.round(geo.height * scale);
-  // Map PDF space (Y up) onto the canvas (Y down) once, then draw in points.
-  const toX = (x) => (x - geo.box.x0) * scale;
-  const toY = (y) => (geo.box.y1 - y) * scale;
-
-  const canvas = document.createElement("canvas");
-  canvas.width = width;
-  canvas.height = height;
-  const ctx = canvas.getContext("2d");
-  if (!ctx) {
-    return Promise.reject(new Error("Canvas 2D is unavailable in this browser."));
-  }
-
-  ctx.fillStyle = "#f7f7f4";
-  ctx.fillRect(0, 0, width, height);
-  ctx.textBaseline = "top";
-
-  for (const node of dom.nodes) {
-    const bb = normalizeRect(node.bbox);
-    const x = toX(bb.x0);
-    const y = toY(bb.y1);
-    const boxWidth = (bb.x1 - bb.x0) * scale;
-    const boxHeight = (bb.y1 - bb.y0) * scale;
-    const fontSize = Number(node.style?.font_size ?? 12) * scale;
-    const kind = nodeKind(node);
-
-    if (kind === "image") {
-      ctx.fillStyle = "#d9dee8";
-      ctx.fillRect(x, y, boxWidth, boxHeight);
-      ctx.strokeStyle = "#9aa3b2";
-      ctx.lineWidth = 2;
-      ctx.strokeRect(x, y, boxWidth, boxHeight);
-      ctx.fillStyle = "#5b6472";
-      ctx.font = `600 ${13 * scale}px Arial, sans-serif`;
-      ctx.fillText("Image", x + 12 * scale, y + boxHeight / 2 - 6 * scale);
-    } else if (kind === "graphic") {
-      drawDemoBarChart(ctx, x, y, boxWidth, boxHeight, scale);
-    } else if (kind === "table") {
-      ctx.strokeStyle = "#5b6472";
-      ctx.lineWidth = Math.max(1, scale);
-      ctx.strokeRect(x, y, boxWidth, boxHeight);
-    } else if (kind === "table_cell") {
-      ctx.strokeStyle = "#9aa3b2";
-      ctx.lineWidth = Math.max(1, scale * 0.5);
-      ctx.strokeRect(x, y, boxWidth, boxHeight);
-      ctx.fillStyle = "#23262e";
-      ctx.font = `${node.style?.font_name?.includes("Bold") ? "700 " : ""}${fontSize}px Arial, sans-serif`;
-      ctx.fillText(String(node.text ?? ""), x + 6 * scale, y + (boxHeight - fontSize) / 2);
-    } else if (kind === "heading") {
-      ctx.fillStyle = "#16181d";
-      ctx.font = `700 ${fontSize}px Arial, sans-serif`;
-      ctx.fillText(String(node.text ?? ""), x, y + 2);
-    } else {
-      ctx.fillStyle = isReadOnlyNode(node) ? "#6b7280" : "#23262e";
-      ctx.font = `${fontSize}px Arial, sans-serif`;
-      drawWrappedText(ctx, String(node.text ?? ""), x, y + 2, boxWidth, fontSize * 1.4);
-    }
-  }
-
-  ctx.fillStyle = "#7c8598";
-  ctx.font = `${11 * scale}px Arial, sans-serif`;
-  ctx.textBaseline = "bottom";
-  ctx.fillText(`Page ${page} (demo render, ${Math.round(Number(dpi) || 144)} dpi)`, (geo.width - 230) * scale, height - 12 * scale);
-
-  return canvas;
-}
-
-function drawDemoBarChart(ctx, x, y, width, height, scale) {
-  const values = [0.45, 0.7, 0.55, 0.9];
-  const gap = 10 * scale;
-  const barWidth = (width - gap * (values.length + 1)) / values.length;
-  ctx.strokeStyle = "#9aa3b2";
-  ctx.lineWidth = Math.max(1, scale);
-  ctx.beginPath();
-  ctx.moveTo(x, y + height);
-  ctx.lineTo(x + width, y + height);
-  ctx.stroke();
-  ctx.fillStyle = "#7aa5ff";
-  values.forEach((value, index) => {
-    const barHeight = value * (height - gap);
-    ctx.fillRect(x + gap + index * (barWidth + gap), y + height - barHeight, barWidth, barHeight);
-  });
-}
-
-function drawWrappedText(ctx, text, x, y, maxWidth, lineHeight) {
-  const words = text.split(/\s+/).filter(Boolean);
-  let line = "";
-  let cursorY = y;
-
-  for (const word of words) {
-    const candidate = line ? `${line} ${word}` : word;
-    if (ctx.measureText(candidate).width > maxWidth && line) {
-      ctx.fillText(line, x, cursorY);
-      cursorY += lineHeight;
-      line = word;
-    } else {
-      line = candidate;
-    }
-  }
-  if (line) {
-    ctx.fillText(line, x, cursorY);
-  }
-}
-
 // ---------------------------------------------------------------------------
 // Open action and event wiring
 // ---------------------------------------------------------------------------
 
 async function openFromInput() {
   const path = el.pdfPathInput.value.trim();
-  if (!path && !demoMode) {
+  if (!path) {
     setStatus("Enter a local PDF path, then press Open.", "error");
     el.pdfPathInput.focus();
     return;
   }
-  await loadDocument(path || DEMO_SOURCE_PATH);
+  await loadDocument(path);
 }
 
 function wireEvents() {
@@ -2888,15 +2118,6 @@ function wireEvents() {
     }
   });
 
-  el.paletteBtn.addEventListener("click", openPalette);
-  el.paletteInput.addEventListener("input", () => renderPalette(el.paletteInput.value));
-  el.paletteInput.addEventListener("keydown", onPaletteInputKeyDown);
-  el.paletteBackdrop.addEventListener("click", (event) => {
-    if (event.target === el.paletteBackdrop) {
-      closePalette();
-    }
-  });
-
   el.editCloseBtn.addEventListener("click", closeEditPanel);
   el.dryRunBtn.addEventListener("click", () => runEdit(true));
   el.applyBtn.addEventListener("click", () => runEdit(false));
@@ -2909,12 +2130,6 @@ function init() {
   updateTopBar();
   buildInspector();
   updateZoomLabel(state.zoom);
-
-  if (demoMode) {
-    el.demoBanner.hidden = false;
-    el.pdfPathInput.value = DEMO_SOURCE_PATH;
-    loadDocument(DEMO_SOURCE_PATH);
-  }
 }
 
 init();

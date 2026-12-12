@@ -152,17 +152,7 @@
           </div>
         </div>
 
-        <button id="paletteBtn" class="btn" type="button" title="Command palette (Ctrl+K)">
-          Commands
-          <kbd class="kbd">Ctrl+K</kbd>
-        </button>
       </header>
-
-      <div id="demoBanner" class="demo-banner" role="note" hidden>
-        Offline demo: this page was opened in a plain browser, outside the Tauri desktop app.
-        Tauri commands are unavailable, so a synthetic document is shown instead. Open
-        <strong>Aclonebat.exe</strong> to edit real PDFs. All demo data stays on this machine.
-      </div>
 
       <div class="workspace">
         <main class="stage" id="stage">
@@ -180,11 +170,10 @@
                 <span class="empty-line empty-line--short"></span>
               </div>
               <h1>Open a PDF to begin</h1>
-              <p>Click Browse… to pick a local PDF, paste a path above, or use the demo page shown outside the desktop app.</p>
+              <p>Click Browse… to pick a local PDF, or paste a path above.</p>
               <ul class="shortcut-list">
                 <li><kbd class="kbd">X</kbd> Toggle X-Ray overlay</li>
                 <li><kbd class="kbd">M</kbd> Move mode: drag a box to reposition it</li>
-                <li><kbd class="kbd">Ctrl+K</kbd> Command palette</li>
                 <li><kbd class="kbd">Ctrl+F</kbd> Search the document</li>
                 <li><kbd class="kbd">Ctrl+Z</kbd> Undo the last edit on this page</li>
                 <li><kbd class="kbd">Ctrl+Scroll</kbd> Zoom the page</li>
@@ -260,36 +249,9 @@
           <kbd class="kbd">Ctrl+Scroll</kbd> Zoom
           <kbd class="kbd">Ctrl+F</kbd> Search
           <kbd class="kbd">Ctrl+Z</kbd> Undo
-          <kbd class="kbd">Ctrl+K</kbd> Commands
         </span>
       </footer>
     </div>
-
-    <div id="paletteBackdrop" class="palette-backdrop" hidden>
-      <div class="palette" role="dialog" aria-modal="true" aria-label="Command palette">
-        <div class="palette-input-row">
-          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="11" cy="11" r="7"/><path d="m21 21-4.3-4.3"/></svg>
-          <label class="sr-only" for="paletteInput">Search commands</label>
-          <input
-            id="paletteInput"
-            class="palette-input"
-            type="text"
-            autocomplete="off"
-            spellcheck="false"
-            placeholder="Type a command…"
-          />
-          <kbd class="kbd">Esc</kbd>
-        </div>
-        <div id="paletteList" class="palette-list" role="listbox" aria-label="Commands"></div>
-        <div class="palette-foot">
-          <span><kbd class="kbd">↑</kbd><kbd class="kbd">↓</kbd> Navigate</span>
-          <span><kbd class="kbd">Enter</kbd> Run</span>
-          <span><kbd class="kbd">Esc</kbd> Close</span>
-        </div>
-      </div>
-    </div>
-
-    <div id="toast" class="toast" role="status" aria-live="polite" hidden></div>
 
     <script src="app.js"></script>
   </body>

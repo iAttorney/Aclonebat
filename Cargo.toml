@@ -1,25 +1,14 @@
 [workspace]
 resolver = "2"
-members = [
-    "crates/aclonebat-cos",
-    "crates/aclonebat-pde",
-    "crates/aclonebat-dissect",
-    "crates/aclonebat-ocr",
-    "crates/aclonebat-render",
-    "crates/aclonebat-edit",
-    "crates/aclonebat-core",
-    "crates/aclonebat-mcp",
-    "crates/aclonebat-cli",
-]
-exclude = [
-    "apps/desktop/src-tauri",
-]
+members = ["crates/aclonebat-core", "crates/aclonebat-cli"]
+exclude = ["apps/desktop/src-tauri"]
 
 [workspace.package]
 version = "0.1.0"
 edition = "2024"
 
 [workspace.dependencies]
+aclonebat-core = { path = "crates/aclonebat-core" }
 anyhow = "1"
 clap = { version = "4", features = ["derive"] }
 image = { version = "0.25", default-features = false, features = ["png"] }
@@ -30,11 +19,28 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 thiserror = "2"
 
-aclonebat-cos = { path = "crates/aclonebat-cos" }
-aclonebat-pde = { path = "crates/aclonebat-pde" }
-aclonebat-dissect = { path = "crates/aclonebat-dissect" }
-aclonebat-ocr = { path = "crates/aclonebat-ocr" }
-aclonebat-render = { path = "crates/aclonebat-render" }
-aclonebat-edit = { path = "crates/aclonebat-edit" }
-aclonebat-core = { path = "crates/aclonebat-core" }
-aclonebat-mcp = { path = "crates/aclonebat-mcp" }
+# Lint policy for human- and AI-written code. Thresholds live in clippy.toml.
+[workspace.lints.rust]
+unsafe_code = "forbid"
+
+[workspace.lints.clippy]
+all = { level = "deny", priority = -1 }
+# No panics on untrusted PDF input.
+unwrap_used = "deny"
+expect_used = "deny"
+panic = "deny"
+todo = "deny"
+unimplemented = "deny"
+unreachable = "deny"
+dbg_macro = "deny"
+# Exhaustive matches over our own enums: adding a variant must break the build.
+wildcard_enum_match_arm = "deny"
+match_wildcard_for_single_variants = "deny"
+# Keep functions small and suppressions justified.
+too_many_lines = "deny"
+cognitive_complexity = "deny"
+fn_params_excessive_bools = "deny"
+allow_attributes_without_reason = "deny"
+needless_pass_by_value = "deny"
+redundant_clone = "deny"
+semicolon_if_nothing_returned = "deny"

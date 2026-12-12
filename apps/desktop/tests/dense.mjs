@@ -6,6 +6,59 @@ import { pathToFileURL } from "node:url";
 import { setTimeout as delay } from "node:timers/promises";
 import assert from "node:assert/strict";
 
+// A stand-in for the Tauri backend: one 1500-node page whose first node is
+// read-only, with edits, undo, search and blank frames.
+function mockTauri() {
+  const rect = (x0, y0, x1, y1) => ({ x0, y0, x1, y1 });
+  let dom = {
+    page_number: 1,
+    view_box: rect(0, 0, 612, 792),
+    rotation: 0,
+    nodes: Array.from({ length: 1500 }, (_, i) => {
+      const x = 6 + (i % 25) * 24, y = 780 - Math.floor(i / 25) * 13;
+      return { id: "N" + i, kind: "paragraph", bbox: rect(x, y - 9, x + 22, y), text: String(i),
+        font: "Helvetica", size: 7, editable: i !== 0 };
+    }),
+  };
+  const undo = [];
+  const gzip = (value) => new Response(new Blob([JSON.stringify(value)]).stream()
+    .pipeThrough(new CompressionStream("gzip"))).arrayBuffer();
+  const apply = (ops, dryRun) => {
+    const next = structuredClone(dom);
+    const warnings = [];
+    for (const op of ops) {
+      const node = next.nodes.find((n) => n.id === op.node_id);
+      if (op.op === "replace_text") {
+        if (op.text.length > 2 * node.text.length) warnings.push({ node_id: node.id, message: "text may overflow" });
+        node.text = op.text;
+      } else {
+        const b = node.bbox;
+        node.bbox = rect(b.x0 + op.dx, b.y0 + op.dy, b.x1 + op.dx, b.y1 + op.dy);
+      }
+    }
+    if (!dryRun) { undo.push(dom); dom = next; }
+    return { applied: ops.length, dry_run: dryRun, warnings };
+  };
+  const commands = {
+    open_pdf: () => ({ version: "1.7", page_count: 1, encrypted: false, tagged: false, title: null, author: null }),
+    page: ({ action }) => {
+      const report = action.type === "apply" ? apply(action.ops, action.dry_run) : null;
+      if (action.type === "undo") dom = undo.pop();
+      return gzip({ dom: report?.dry_run ? null : dom, undo_depth: undo.length, report });
+    },
+    render_page: ({ dpi, region }) => {
+      const scale = dpi / 72;
+      const [w, h] = region ? [region[2], region[3]] : [Math.floor(612 * scale), Math.floor(792 * scale)];
+      const bytes = new Uint8Array(w * h * 4 + 4).fill(255);
+      new DataView(bytes.buffer).setUint32(w * h * 4, w, true);
+      return bytes.buffer;
+    },
+    search_pdf: ({ query }) => dom.nodes.filter((n) => n.text.includes(query))
+      .map((n) => ({ page_number: 1, node_id: n.id, bbox: n.bbox, snippet: n.text })),
+  };
+  window.__TAURI__ = { core: { invoke: async (command, args) => commands[command](args) } };
+}
+
 // From the repository root, run with Node 24.4+ and a local Edge installation.
 const profile = mkdtempDisposableSync(tmpdir() + "/aclonebat-edge-");
 const csp = JSON.parse(readFileSync("apps/desktop/src-tauri/tauri.conf.json", "utf8")).app.security.csp;
@@ -39,6 +92,7 @@ try {
   const { socket, send, evaluate, waitFor, errors } = await connect(
     pages.find((p) => p.type === "page").webSocketDebuggerUrl,
   );
+  await send("Page.addScriptToEvaluateOnNewDocument", { source: `(${mockTauri})()` });
   await send("Page.addScriptToEvaluateOnNewDocument", {
     source: `
     const watchHead = new MutationObserver(()=>{
@@ -54,17 +108,10 @@ try {
   });
   await send("Page.navigate", { url: pathToFileURL("apps/desktop/dist/index.html").href });
   await delay(200);
-  await waitFor('typeof state!=="undefined" && !!state.renderedPage');
+  await waitFor('typeof loadDocument==="function"');
   assert.equal(await evaluate('document.querySelector("meta[http-equiv]").content'), csp);
-  await evaluate(`(async()=>{
-   const page=getDemoDom(1);
-   page.nodes=Array.from({length:1500},(_,i)=>{
-     const x=6+i%25*24,y=780-Math.floor(i/25)*13;
-     return {id:'N'+i,kind:'paragraph',bbox:{x0:x,x1:x+22,y0:y-9,y1:y},text:String(i),
-       style:{font_name:'Helvetica',font_size:7},source_op_indices:i===0?[]:[i]};
-   });
-   await loadCurrentPage();
- })()`);
+  await evaluate('loadDocument("C:/dense.pdf")');
+  await waitFor("state.renderedPage === 1");
   await delay(120);
   const key = async (key, ctrl = false) => {
     for (const type of ["rawKeyDown", "keyUp"])
@@ -255,9 +302,10 @@ try {
   await key("Escape");
   await key("x");
   await evaluate(`(() => {
-    const cell={...findNode('N12'),id:"T/r0c0",kind:"table_cell",bbox:[80,630,180,660]};
-    setDom({...state.dom,view_box:[20,20,600,770],rotation:90,nodes:[
-      {id:"T",kind:"table",bbox:[40,480,200,720],source_op_indices:[1]},
+    const rect=(x0,y0,x1,y1)=>({x0,y0,x1,y1});
+    const cell={...findNode('N12'),id:"T/r0c0",kind:"table_cell",row:0,col:0,bbox:rect(80,630,180,660)};
+    setDom({...state.dom,view_box:rect(20,20,600,770),rotation:90,nodes:[
+      {id:"T",kind:"table",rows:1,cols:1,bbox:rect(40,480,200,720),editable:true},
       cell
     ]});
     updatePageSize();

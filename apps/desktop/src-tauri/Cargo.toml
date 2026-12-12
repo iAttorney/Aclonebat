@@ -22,3 +22,15 @@ tauri = { version = "2", features = [] }
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.61", features = ["Win32_UI_Controls_Dialogs"] }
+
+[lints.rust]
+unsafe_code = "deny"
+
+[lints.clippy]
+all = { level = "deny", priority = -1 }
+unwrap_used = "deny"
+expect_used = "deny"
+panic = "deny"
+wildcard_enum_match_arm = "deny"
+allow_attributes_without_reason = "deny"
+needless_pass_by_value = "deny"

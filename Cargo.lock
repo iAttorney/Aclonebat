@@ -7,9 +7,10 @@ name = "aclonebat-cli"
 version = "0.1.0"
 dependencies = [
  "aclonebat-core",
- "aclonebat-mcp",
  "anyhow",
  "clap",
+ "lopdf",
+ "serde",
  "serde_json",
 ]
 
@@ -17,82 +18,11 @@ dependencies = [
 name = "aclonebat-core"
 version = "0.1.0"
 dependencies = [
- "aclonebat-cos",
- "aclonebat-dissect",
- "aclonebat-edit",
- "aclonebat-ocr",
- "aclonebat-pde",
- "aclonebat-render",
+ "image",
  "lopdf",
- "serde",
- "thiserror",
-]
-
-[[package]]
-name = "aclonebat-cos"
-version = "0.1.0"
-dependencies = [
- "lopdf",
- "serde",
- "thiserror",
-]
-
-[[package]]
-name = "aclonebat-dissect"
-version = "0.1.0"
-dependencies = [
- "aclonebat-pde",
+ "pdfium-render",
  "rstar",
  "serde",
-]
-
-[[package]]
-name = "aclonebat-edit"
-version = "0.1.0"
-dependencies = [
- "aclonebat-dissect",
- "aclonebat-pde",
- "serde",
- "thiserror",
-]
-
-[[package]]
-name = "aclonebat-mcp"
-version = "0.1.0"
-dependencies = [
- "aclonebat-core",
- "anyhow",
- "serde",
- "serde_json",
-]
-
-[[package]]
-name = "aclonebat-ocr"
-version = "0.1.0"
-dependencies = [
- "aclonebat-dissect",
- "aclonebat-pde",
- "serde",
- "thiserror",
-]
-
-[[package]]
-name = "aclonebat-pde"
-version = "0.1.0"
-dependencies = [
- "aclonebat-cos",
- "lopdf",
- "serde",
- "thiserror",
-]
-
-[[package]]
-name = "aclonebat-render"
-version = "0.1.0"
-dependencies = [
- "aclonebat-pde",
- "image",
- "pdfium-render",
  "thiserror",
 ]
 

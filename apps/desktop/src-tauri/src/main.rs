@@ -1,357 +1,205 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
-use flate2::{Compression, write::GzEncoder};
-use serde::Serialize;
+//! Thin Tauri adapter over `aclonebat_core::Session`. Every command runs on a
+//! blocking worker so parsing, dissection and rasterization never stall the
+//! main thread. Foreground commands bump `foreground`; a prefetch carries the
+//! value it started with and gives up once that changes.
+
+use std::io::Write as _;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Mutex, MutexGuard};
 
 use aclonebat_core::{
-    DocumentSession, NodeKind, PdfDocumentInfo, PdfRect, PdfSaveMode, PreviewRenderer, SaveReport,
-    SearchHit, SemanticEditOp, SemanticEditReport, TextStyle,
+    DocumentInfo, EditOp, EditReport, Error, PageDom, Renderer, SaveMode, SaveReport, SearchHit, Session, View,
 };
-use tauri::State;
-use tauri::ipc::Response;
+use flate2::{Compression, write::GzEncoder};
+use serde::{Deserialize, Serialize};
+use tauri::{AppHandle, Manager, ipc::Response};
 
-const NO_DOCUMENT_OPEN: &str = "no PDF open";
-
-/// One open PDF, shared between the webview's async command handlers.
-///
-/// Every command runs on a blocking worker thread, so PDF parsing, dissection
-/// and PDFium rasterization never stall the Tauri main thread.
-struct AppState {
-    session: SharedSession,
-    renderer: Arc<Mutex<PreviewRenderer>>,
-    foreground: Arc<AtomicU64>,
+#[derive(Default)]
+struct App {
+    session: Mutex<Option<Session>>,
+    renderer: Mutex<Option<Renderer>>,
+    foreground: AtomicU64,
 }
 
-type SharedSession = Arc<Mutex<Option<DocumentSession>>>;
+impl App {
+    fn session(&self) -> Result<MutexGuard<'_, Option<Session>>, String> {
+        self.session.lock().map_err(|e| e.to_string())
+    }
 
-/// Locks the session slot, mapping a poisoned mutex to an IPC error string.
-fn session_guard(
-    session: &SharedSession,
-) -> Result<MutexGuard<'_, Option<DocumentSession>>, String> {
-    session
-        .lock()
-        .map_err(|error| format!("session lock poisoned: {error}"))
+    /// Runs `f` on the open session while holding its lock.
+    fn with<T>(&self, f: impl FnOnce(&mut Session) -> Result<T, Error>) -> Result<T, String> {
+        f(self.session()?.as_mut().ok_or("no PDF open")?).map_err(|e| e.to_string())
+    }
+
+    /// Returns the ticket a prefetch compares against; foreground work bumps it.
+    fn ticket(&self, prefetch: bool) -> u64 {
+        self.foreground.fetch_add(u64::from(!prefetch), Ordering::Relaxed)
+    }
+
+    fn cancelled(&self, ticket: u64) -> bool {
+        self.foreground.load(Ordering::Relaxed) != ticket
+    }
 }
 
-/// Maps a blocking-task join failure to an IPC error string.
-fn join_error(error: tauri::Error) -> String {
-    format!("background task failed: {error}")
+async fn blocking<T: Send + 'static>(
+    app: AppHandle,
+    work: impl FnOnce(&App) -> Result<T, String> + Send + 'static,
+) -> Result<T, String> {
+    tauri::async_runtime::spawn_blocking(move || work(&app.state::<App>())).await.map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
-async fn open_pdf(path: String, state: State<'_, AppState>) -> Result<PdfDocumentInfo, String> {
-    state.foreground.fetch_add(1, Ordering::Relaxed);
-    let shared = Arc::clone(&state.session);
-    tauri::async_runtime::spawn_blocking(move || {
-        let opened = DocumentSession::open(&path).map_err(|error| error.to_string())?;
-        let info = opened.info();
-        *session_guard(&shared)? = Some(opened);
+async fn open_pdf(app: AppHandle, path: String) -> Result<DocumentInfo, String> {
+    blocking(app, move |app| {
+        app.ticket(false);
+        let session = Session::open(&path).map_err(|e| e.to_string())?;
+        let info = session.info();
+        *app.session()? = Some(session);
         Ok(info)
     })
     .await
-    .map_err(join_error)?
+}
+
+#[derive(Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+enum PageAction {
+    Inspect {
+        #[serde(default)]
+        prefetch: bool,
+    },
+    Apply {
+        ops: Vec<EditOp>,
+        dry_run: bool,
+    },
+    Undo,
 }
 
 #[derive(Serialize)]
-struct UiDomNode {
-    id: String,
-    kind: NodeKind,
-    bbox: PdfRect,
-    text: Option<String>,
-    style: Option<TextStyle>,
-    editable: bool,
-}
-
-#[derive(Serialize)]
-struct UiPageDom {
-    page_number: u32,
-    media_box: PdfRect,
-    view_box: PdfRect,
-    rotation: u16,
-    nodes: Vec<UiDomNode>,
-}
-
-#[derive(Serialize)]
-struct PageUpdate {
-    dom: Option<UiPageDom>,
+struct PageUpdate<'a> {
+    /// Absent after a dry run, which changes nothing.
+    dom: Option<&'a PageDom>,
     undo_depth: usize,
-    report: Option<SemanticEditReport>,
+    report: Option<EditReport>,
 }
 
-impl PageUpdate {
-    fn read(
-        session: &mut DocumentSession,
-        page: u32,
-        report: Option<SemanticEditReport>,
-    ) -> Result<Self, String> {
-        let undo_depth = session.page_undo_depth(page);
-        if report.as_ref().is_some_and(|r| r.dry_run) {
-            return Ok(Self {
-                dom: None,
-                undo_depth,
-                report,
-            });
-        }
-        let dom = session.inspect_page(page).map_err(|e| e.to_string())?;
-        let nodes = dom
-            .nodes
-            .iter()
-            .map(|node| UiDomNode {
-                id: node.id.clone(),
-                kind: node.kind,
-                bbox: node.bbox,
-                text: node.text.clone(),
-                style: node.style.clone(),
-                editable: !node.source_op_indices.is_empty(),
-            })
-            .collect();
-        Ok(Self {
-            dom: Some(UiPageDom {
-                page_number: page,
-                media_box: dom.media_box,
-                view_box: dom.view_box,
-                rotation: dom.rotation,
-                nodes,
-            }),
-            undo_depth,
-            report,
-        })
-    }
-
-    // Compress only the semantic data, outside the session lock.
-    fn encode(self) -> Result<Vec<u8>, String> {
+/// Runs `action` on `page` and returns the gzip-compressed `PageUpdate`.
+#[tauri::command]
+async fn page(app: AppHandle, page: u32, action: PageAction) -> Result<Response, String> {
+    blocking(app, move |app| {
+        let prefetch = matches!(action, PageAction::Inspect { prefetch: true });
+        let ticket = app.ticket(prefetch);
+        // Dissect outside the lock so other commands are not blocked.
+        let loaded = app.with(|s| s.pending(page).map(|p| p.load()).transpose())?;
+        let json = app.with(|session| {
+            if prefetch && app.cancelled(ticket) {
+                return Err(Error::Cancelled);
+            }
+            if let Some(loaded) = loaded {
+                session.adopt(loaded);
+            }
+            let report = match action {
+                PageAction::Inspect { .. } => None,
+                PageAction::Apply { ops, dry_run } => Some(session.apply(page, &ops, dry_run)?),
+                PageAction::Undo => session.undo(page).map(|()| None)?,
+            };
+            let undo_depth = session.undo_depth(page);
+            let dom = if report.as_ref().is_some_and(|r| r.dry_run) { None } else { Some(session.page(page)?) };
+            Ok(serde_json::to_vec(&PageUpdate { dom, undo_depth, report }))
+        })?;
         let mut encoder = GzEncoder::new(Vec::new(), Compression::fast());
-        serde_json::to_writer(&mut encoder, &self).map_err(|e| e.to_string())?;
-        encoder.finish().map_err(|e| e.to_string())
-    }
-}
-
-#[tauri::command]
-async fn inspect_page(
-    page: u32,
-    prefetch: Option<bool>,
-    state: State<'_, AppState>,
-) -> Result<Response, String> {
-    let shared = Arc::clone(&state.session);
-    let foreground = Arc::clone(&state.foreground);
-    let background = prefetch.unwrap_or(false);
-    let ticket = foreground.fetch_add(u64::from(!background), Ordering::Relaxed);
-    tauri::async_runtime::spawn_blocking(move || {
-        let work = session_guard(&shared)?
-            .as_ref()
-            .ok_or(NO_DOCUMENT_OPEN)?
-            .pending_inspection(page);
-        let result = work
-            .map(|job| job.run())
-            .transpose()
-            .map_err(|e| e.to_string())?;
-        let mut guard = session_guard(&shared)?;
-        if background && foreground.load(Ordering::Relaxed) != ticket {
-            return Err("prefetch cancelled".to_string());
-        }
-        let session = guard.as_mut().ok_or(NO_DOCUMENT_OPEN)?;
-        if let Some(result) = result {
-            session.accept_inspection(result);
-        }
-        let update = PageUpdate::read(session, page, None)?;
-        drop(guard);
-        update.encode().map(Response::new)
+        encoder.write_all(&json.map_err(|e| e.to_string())?).map_err(|e| e.to_string())?;
+        encoder.finish().map(Response::new).map_err(|e| e.to_string())
     })
     .await
-    .map_err(join_error)?
 }
 
-#[tauri::command]
-async fn apply_edits(
-    page: u32,
-    ops: Vec<SemanticEditOp>,
-    dry_run: bool,
-    state: State<'_, AppState>,
-) -> Result<Response, String> {
-    state.foreground.fetch_add(1, Ordering::Relaxed);
-    let shared = Arc::clone(&state.session);
-    tauri::async_runtime::spawn_blocking(move || {
-        let mut guard = session_guard(&shared)?;
-        let session = guard.as_mut().ok_or(NO_DOCUMENT_OPEN)?;
-        let report = session
-            .apply_edits(page, &ops, dry_run)
-            .map_err(|e| e.to_string())?;
-        let update = PageUpdate::read(session, page, Some(report))?;
-        drop(guard);
-        update.encode().map(Response::new)
-    })
-    .await
-    .map_err(join_error)?
-}
-
+/// RGBA pixels followed by the frame width as a little-endian `u32`.
 #[tauri::command]
 async fn render_page(
+    app: AppHandle,
     page: u32,
     dpi: f32,
     region: Option<[u32; 4]>,
-    prefetch: Option<bool>,
-    state: State<'_, AppState>,
+    prefetch: bool,
 ) -> Result<Response, String> {
-    let shared = Arc::clone(&state.session);
-    let foreground = Arc::clone(&state.foreground);
-    let background = prefetch.unwrap_or(false);
-    let ticket = foreground.fetch_add(u64::from(!background), Ordering::Relaxed);
-    let renderer = Arc::clone(&state.renderer);
-    tauri::async_runtime::spawn_blocking(move || {
-        let preview = session_guard(&shared)?
-            .as_mut()
-            .ok_or(NO_DOCUMENT_OPEN)?
-            .page_preview(page)
-            .map_err(|e| e.to_string())?;
-        if background && foreground.load(Ordering::Relaxed) != ticket {
-            return Err("prefetch cancelled".to_string());
-        }
-        let cancelled = || foreground.load(Ordering::Relaxed) != ticket;
-        let check = background.then_some(&cancelled as &dyn Fn() -> bool);
-        let mut worker = if background {
-            match renderer.try_lock() {
-                Ok(worker) => worker,
-                Err(std::sync::TryLockError::WouldBlock) => {
-                    return Err("prefetch cancelled".to_string());
-                }
-                Err(error) => return Err(error.to_string()),
-            }
+    blocking(app, move |app| {
+        let ticket = app.ticket(prefetch);
+        let bytes = app.with(Session::edited_bytes)?;
+        // A prefetch never waits for the renderer.
+        let mut renderer = if prefetch {
+            app.renderer.try_lock().map_err(|_| Error::Cancelled.to_string())?
         } else {
-            renderer.lock().map_err(|e| e.to_string())?
+            app.renderer.lock().map_err(|e| e.to_string())?
         };
-        let frame = worker
-            .render(&preview, dpi, region, check)
-            .map_err(|e| e.to_string())?;
-        if background && cancelled() {
-            return Err("prefetch cancelled".to_string());
+        if renderer.is_none() {
+            *renderer = Some(Renderer::new().map_err(|e| e.to_string())?);
         }
-        Ok(Response::new(frame))
+        let cancelled = || app.cancelled(ticket);
+        let cancel = prefetch.then_some(&cancelled as &dyn Fn() -> bool);
+        let renderer = renderer.as_mut().ok_or("renderer unavailable")?;
+        let mut frame = renderer.render(&bytes, View { page, dpi, region }, cancel).map_err(|e| e.to_string())?;
+        frame.rgba.extend_from_slice(&frame.width.to_le_bytes());
+        Ok(Response::new(frame.rgba))
     })
     .await
-    .map_err(join_error)?
 }
 
 #[tauri::command]
-async fn undo_page(page: u32, state: State<'_, AppState>) -> Result<Response, String> {
-    state.foreground.fetch_add(1, Ordering::Relaxed);
-    let shared = Arc::clone(&state.session);
-    tauri::async_runtime::spawn_blocking(move || {
-        let mut guard = session_guard(&shared)?;
-        let session = guard.as_mut().ok_or(NO_DOCUMENT_OPEN)?;
-        session.undo(page).map_err(|e| e.to_string())?;
-        let update = PageUpdate::read(session, page, None)?;
-        drop(guard);
-        update.encode().map(Response::new)
-    })
-    .await
-    .map_err(join_error)?
+async fn search_pdf(app: AppHandle, query: String) -> Result<Vec<SearchHit>, String> {
+    blocking(app, move |app| app.with(|s| s.search(&query))).await
+}
+
+/// Saves the edited document; the core refuses to overwrite the opened file.
+#[tauri::command]
+async fn save_pdf(app: AppHandle, output_path: String, mode: SaveMode) -> Result<SaveReport, String> {
+    blocking(app, move |app| app.with(|s| s.save(&output_path, mode))).await
 }
 
 #[tauri::command]
-async fn search_pdf(query: String, state: State<'_, AppState>) -> Result<Vec<SearchHit>, String> {
-    let shared = Arc::clone(&state.session);
-    tauri::async_runtime::spawn_blocking(move || {
-        let mut guard = session_guard(&shared)?;
-        let session = guard.as_mut().ok_or(NO_DOCUMENT_OPEN)?;
-        session.search(&query).map_err(|error| error.to_string())
-    })
-    .await
-    .map_err(join_error)?
+async fn pick_pdf_file(app: AppHandle) -> Result<Option<String>, String> {
+    blocking(app, |_| pick_pdf_file_blocking()).await
 }
 
-/// Saves the edited document. Refuses to write over the PDF that was opened.
-#[tauri::command]
-async fn save_pdf(
-    output_path: String,
-    compact: bool,
-    state: State<'_, AppState>,
-) -> Result<SaveReport, String> {
-    let shared = Arc::clone(&state.session);
-    tauri::async_runtime::spawn_blocking(move || {
-        let mut guard = session_guard(&shared)?;
-        let session = guard.as_mut().ok_or(NO_DOCUMENT_OPEN)?;
-        let mode = if compact {
-            PdfSaveMode::Compact
-        } else {
-            PdfSaveMode::Incremental
-        };
-        session
-            .save(&output_path, mode)
-            .map_err(|error| error.to_string())
-    })
-    .await
-    .map_err(join_error)?
-}
-
-#[tauri::command]
-async fn pick_pdf_file() -> Result<Option<String>, String> {
-    tauri::async_runtime::spawn_blocking(pick_pdf_file_blocking)
-        .await
-        .map_err(join_error)?
-}
-
-/// Native "Open PDF" dialog. The desktop build targets Windows, where the
-/// shell's dialog is available without pulling in a network-capable crate.
+/// Native "Open PDF" dialog, without pulling in a network-capable crate.
 #[cfg(windows)]
+#[allow(unsafe_code, reason = "Win32 GetOpenFileNameW has no safe wrapper in windows-sys")]
 fn pick_pdf_file_blocking() -> Result<Option<String>, String> {
     use windows_sys::Win32::UI::Controls::Dialogs::{
-        CommDlgExtendedError, GetOpenFileNameW, OFN_EXPLORER, OFN_FILEMUSTEXIST, OFN_NOCHANGEDIR,
-        OFN_PATHMUSTEXIST, OPENFILENAMEW,
+        CommDlgExtendedError, GetOpenFileNameW, OFN_EXPLORER, OFN_FILEMUSTEXIST, OFN_NOCHANGEDIR, OFN_PATHMUSTEXIST,
+        OPENFILENAMEW,
     };
     let mut path = vec![0u16; 32768];
     let filter: Vec<u16> = "PDF files (*.pdf)\0*.pdf\0\0".encode_utf16().collect();
     let mut dialog = OPENFILENAMEW {
-        lStructSize: std::mem::size_of::<OPENFILENAMEW>() as u32,
+        lStructSize: u32::try_from(size_of::<OPENFILENAMEW>()).map_err(|e| e.to_string())?,
         lpstrFile: path.as_mut_ptr(),
-        nMaxFile: path.len() as u32,
+        nMaxFile: u32::try_from(path.len()).map_err(|e| e.to_string())?,
         lpstrFilter: filter.as_ptr(),
         Flags: OFN_EXPLORER | OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR,
         ..Default::default()
     };
-    // SAFETY: both buffers remain live for the synchronous dialog call.
+    // SAFETY: both buffers outlive the synchronous dialog call.
     if unsafe { GetOpenFileNameW(&mut dialog) } == 0 {
-        // SAFETY: query the error on the same thread immediately after failure.
+        // SAFETY: queried on the same thread right after the failure.
         return match unsafe { CommDlgExtendedError() } {
             0 => Ok(None),
             code => Err(format!("Open PDF dialog failed ({code:#x})")),
         };
     }
-    let end = path
-        .iter()
-        .position(|&c| c == 0)
-        .ok_or("invalid file dialog response")?;
-    String::from_utf16(&path[..end])
-        .map(Some)
-        .map_err(|e| e.to_string())
+    let end = path.iter().position(|&c| c == 0).unwrap_or(path.len());
+    String::from_utf16(path.get(..end).unwrap_or_default()).map(Some).map_err(|e| e.to_string())
 }
 
 #[cfg(not(windows))]
 fn pick_pdf_file_blocking() -> Result<Option<String>, String> {
-    Err(
-        "The browse dialog is only available on Windows; type a local PDF path instead."
-            .to_string(),
-    )
+    Err("The browse dialog is only available on Windows; type a local PDF path instead.".to_owned())
 }
 
-fn main() {
+fn main() -> Result<(), tauri::Error> {
     tauri::Builder::default()
-        .manage(AppState {
-            session: Arc::new(Mutex::new(None)),
-            foreground: Arc::default(),
-            renderer: Arc::default(),
-        })
-        .invoke_handler(tauri::generate_handler![
-            open_pdf,
-            inspect_page,
-            apply_edits,
-            render_page,
-            save_pdf,
-            undo_page,
-            search_pdf,
-            pick_pdf_file
-        ])
+        .manage(App::default())
+        .invoke_handler(tauri::generate_handler![open_pdf, page, render_page, search_pdf, save_pdf, pick_pdf_file])
         .run(tauri::generate_context!())
-        .expect("failed to run Aclonebat desktop app");
 }
