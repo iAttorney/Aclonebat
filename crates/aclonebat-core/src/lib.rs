@@ -10,8 +10,8 @@ use aclonebat_edit::{
 };
 use aclonebat_ocr::{ScanAnalysis, detect_scanned_page};
 use aclonebat_pde::{
-    PdeError, Rect, extract_page_pde, move_page_ops, redact::redact_page_content,
-    rewrite_page_text_ops,
+    PageOpEdits, PdeError, Rect, apply_page_op_edits, extract_page_pde,
+    redact::redact_page_content_with_patterns,
 };
 use aclonebat_render::{PdfRenderer, RenderCache, RenderError, RenderKey, RenderSource};
 use serde::{Deserialize, Serialize};
@@ -63,22 +63,6 @@ pub struct SaveReport {
     /// Mode actually written (may differ from the requested mode).
     pub mode_used: SaveMode,
     pub warnings: Vec<String>,
-}
-
-// TODO(merge): replace with aclonebat_pde::PageOpEdits
-/// Per-page content-stream edits derived from the DOM diff. All operator
-/// indices refer to the page's ORIGINAL content stream.
-#[derive(Debug, Clone, Default, PartialEq)]
-struct PageOpEdits {
-    replacements: Vec<(Vec<usize>, String)>,
-    deletions: Vec<usize>,
-    moves: Vec<(Vec<usize>, f32, f32)>,
-}
-
-impl PageOpEdits {
-    fn is_empty(&self) -> bool {
-        self.replacements.is_empty() && self.deletions.is_empty() && self.moves.is_empty()
-    }
 }
 
 /// In-memory serialization of the edited document for one revision.
@@ -242,13 +226,18 @@ impl DocumentSession {
         }
         let original = &self.original_doms[&page_number];
         let plan = plan_redactions(original, rects, patterns);
-        let excised_ops = redact_page_content(
+        let outcome = redact_page_content_with_patterns(
             &mut self.cos,
             page_number,
             &plan.op_indices,
             &plan.rects,
+            patterns,
             label,
         )?;
+        let excised_ops = outcome.excised_text_ops
+            + outcome.removed_do_ops.len()
+            + outcome.removed_path_ops.len()
+            + outcome.removed_inline_image_ops.len();
 
         // Re-baseline: the redacted content is the new original for this page.
         self.dom_cache.remove(&page_number);
@@ -337,7 +326,12 @@ impl DocumentSession {
             self.original_doms.get(&page_number),
             self.dom_cache.get(&page_number),
         ) {
-            (Some(orig), Some(curr)) => !build_page_op_edits(orig, curr).is_empty(),
+            (Some(orig), Some(curr)) => {
+                let edits = build_page_op_edits(orig, curr);
+                !edits.replacements.is_empty()
+                    || !edits.deletions.is_empty()
+                    || !edits.moves.is_empty()
+            }
             _ => false,
         }
     }
@@ -372,8 +366,11 @@ impl DocumentSession {
                 continue;
             };
             let edits = build_page_op_edits(orig, curr);
-            if !edits.is_empty() {
-                warnings.extend(apply_page_op_edits_compat(&mut doc, page_number, &edits)?);
+            if !edits.replacements.is_empty()
+                || !edits.deletions.is_empty()
+                || !edits.moves.is_empty()
+            {
+                warnings.extend(apply_page_op_edits(&mut doc, page_number, &edits)?);
             }
         }
         Ok((doc, warnings))
@@ -444,48 +441,6 @@ fn build_page_op_edits(orig: &PageDom, curr: &PageDom) -> PageOpEdits {
     edits.deletions.sort_unstable();
     edits.deletions.dedup();
     edits
-}
-
-// TODO(merge): replace with aclonebat_pde::apply_page_op_edits
-/// Temporary shim over the existing PDE rewrite primitives: a replacement puts
-/// the whole new text into the first op and empties the rest; a deletion is an
-/// empty-string rewrite (so only `Tj`/`TJ` operators can be deleted). Returns
-/// warnings for targeted operators that could not be rewritten.
-fn apply_page_op_edits_compat(
-    doc: &mut CosDocument,
-    page_number: u32,
-    edits: &PageOpEdits,
-) -> Result<Vec<String>, PdeError> {
-    let mut warnings = Vec::new();
-    let mut rewrites: Vec<(usize, String)> = Vec::new();
-    for (ops, text) in &edits.replacements {
-        if let Some((first, rest)) = ops.split_first() {
-            rewrites.push((*first, text.clone()));
-            rewrites.extend(rest.iter().map(|&op| (op, String::new())));
-        }
-    }
-    // Deletions go last so they win over replacements of the same op.
-    rewrites.extend(edits.deletions.iter().map(|&op| (op, String::new())));
-
-    if !rewrites.is_empty() {
-        let mut targeted: Vec<usize> = rewrites.iter().map(|(op, _)| *op).collect();
-        targeted.sort_unstable();
-        targeted.dedup();
-        // Text rewrites must land first: they preserve the operator count,
-        // whereas `move_page_ops` inserts `Td`/`cm` operators.
-        let rewritten = rewrite_page_text_ops(doc, page_number, &rewrites)?;
-        if rewritten < targeted.len() {
-            warnings.push(format!(
-                "page {page_number}: {} of {} targeted operators are not Tj/TJ text operators and were left unchanged",
-                targeted.len() - rewritten,
-                targeted.len()
-            ));
-        }
-    }
-    if !edits.moves.is_empty() {
-        move_page_ops(doc, page_number, &edits.moves)?;
-    }
-    Ok(warnings)
 }
 
 #[cfg(test)]
