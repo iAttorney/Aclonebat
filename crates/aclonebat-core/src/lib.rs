@@ -8,7 +8,10 @@ use aclonebat_edit::{
     verify_redaction,
 };
 use aclonebat_ocr::{ScanAnalysis, detect_scanned_page};
-use aclonebat_pde::{PdeError, Rect, extract_page_pde, redact::redact_page_content, rewrite_page_text_ops};
+use aclonebat_pde::{
+    PdeError, Rect, extract_page_pde, move_page_ops, redact::redact_page_content,
+    rewrite_page_text_ops,
+};
 use aclonebat_render::{PdfRenderer, RenderError};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -184,8 +187,8 @@ impl DocumentSession {
         Ok(renderer.render_page_png(&self.source_path, page_number, dpi, crop)?)
     }
 
-    /// Commits pending DOM text edits/deletions into the underlying PDF content streams
-    /// and writes the document to `output`.
+    /// Commits pending DOM text edits/deletions/moves into the underlying PDF content
+    /// streams and writes the document to `output`.
     pub fn save(&mut self, output: impl AsRef<Path>, mode: SaveMode) -> Result<(), CoreError> {
         self.flush_dom_edits_to_cos()?;
         self.cos.save(output, mode)?;
@@ -205,30 +208,40 @@ impl DocumentSession {
             let curr_by_id: HashMap<&str, &DomNode> =
                 curr.nodes.iter().map(|n| (n.id.as_str(), n)).collect();
             let mut replacements: Vec<(usize, String)> = Vec::new();
+            let mut moves: Vec<(Vec<usize>, f32, f32)> = Vec::new();
 
             for orig_node in &orig.nodes {
                 if orig_node.source_op_indices.is_empty() {
                     continue;
                 }
-                match curr_by_id.get(orig_node.id.as_str()) {
-                    None => {
-                        for &op_idx in &orig_node.source_op_indices {
-                            replacements.push((op_idx, String::new()));
-                        }
+                let Some(curr_node) = curr_by_id.get(orig_node.id.as_str()) else {
+                    for &op_idx in &orig_node.source_op_indices {
+                        replacements.push((op_idx, String::new()));
                     }
-                    Some(curr_node) if curr_node.text != orig_node.text => {
-                        let new_text = curr_node.text.clone().unwrap_or_default();
-                        replacements.push((orig_node.source_op_indices[0], new_text));
-                        for &op_idx in &orig_node.source_op_indices[1..] {
-                            replacements.push((op_idx, String::new()));
-                        }
+                    continue;
+                };
+                if curr_node.text != orig_node.text {
+                    let new_text = curr_node.text.clone().unwrap_or_default();
+                    replacements.push((orig_node.source_op_indices[0], new_text));
+                    for &op_idx in &orig_node.source_op_indices[1..] {
+                        replacements.push((op_idx, String::new()));
                     }
-                    _ => {}
+                }
+
+                let dx = curr_node.bbox.x0 - orig_node.bbox.x0;
+                let dy = curr_node.bbox.y0 - orig_node.bbox.y0;
+                if dx.abs() > 0.01 || dy.abs() > 0.01 {
+                    moves.push((orig_node.source_op_indices.clone(), dx, dy));
                 }
             }
 
+            // Text rewrites must land first: they preserve the operator count,
+            // whereas `move_page_ops` inserts `Td`/`cm` operators.
             if !replacements.is_empty() {
                 rewrite_page_text_ops(&mut self.cos, page_number, &replacements)?;
+            }
+            if !moves.is_empty() {
+                move_page_ops(&mut self.cos, page_number, &moves)?;
             }
         }
         Ok(())

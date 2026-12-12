@@ -82,6 +82,17 @@
             <kbd class="kbd">Tab</kbd>
           </button>
           <button
+            id="moveBtn"
+            class="btn btn-toggle"
+            type="button"
+            aria-pressed="false"
+            disabled
+            title="Move mode: drag any box to reposition its content (M)"
+          >
+            Move
+            <kbd class="kbd">M</kbd>
+          </button>
+          <button
             id="inspectorBtn"
             class="btn btn-toggle"
             type="button"
@@ -171,9 +182,11 @@
               <p>Click Browse… to pick a local PDF, paste a path above, or use the demo page shown outside the desktop app.</p>
               <ul class="shortcut-list">
                 <li><kbd class="kbd">Tab</kbd> Toggle X-Ray overlay</li>
+                <li><kbd class="kbd">M</kbd> Move mode: drag a box to reposition it</li>
                 <li><kbd class="kbd">Ctrl+K</kbd> Command palette</li>
                 <li><kbd class="kbd">Ctrl+F</kbd> Search the document</li>
                 <li><kbd class="kbd">Ctrl+Z</kbd> Undo the last edit on this page</li>
+                <li><kbd class="kbd">Ctrl+Scroll</kbd> Zoom the page</li>
                 <li>Click a highlighted block on the page to edit its text</li>
               </ul>
             </div>
@@ -258,6 +271,8 @@
         <span id="docMeta" class="status-meta"></span>
         <span class="status-shortcuts">
           <kbd class="kbd">Tab</kbd> X-Ray
+          <kbd class="kbd">M</kbd> Move
+          <kbd class="kbd">Ctrl+Scroll</kbd> Zoom
           <kbd class="kbd">Ctrl+F</kbd> Search
           <kbd class="kbd">Ctrl+Z</kbd> Undo
           <kbd class="kbd">Ctrl+K</kbd> Commands

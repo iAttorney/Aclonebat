@@ -27,6 +27,7 @@ const el = {
   zoomInBtn: document.getElementById("zoomInBtn"),
   zoomLabelBtn: document.getElementById("zoomLabelBtn"),
   xrayBtn: document.getElementById("xrayBtn"),
+  moveBtn: document.getElementById("moveBtn"),
   inspectorBtn: document.getElementById("inspectorBtn"),
   saveBtn: document.getElementById("saveBtn"),
   saveMenu: document.getElementById("saveMenu"),
@@ -70,7 +71,9 @@ const el = {
 
 const BASE_PAGE_WIDTH = 760;
 const MIN_ZOOM = 0.25;
-const MAX_ZOOM = 3;
+const MAX_ZOOM = 4;
+const ZOOM_STEP = 0.1;
+const DRAG_THRESHOLD_PX = 2;
 const DEMO_SOURCE_PATH = "C:\\Demo\\quarterly-report.pdf";
 const KIND_ORDER = [
   { kind: "heading", label: "Heading", plural: "Headings" },
@@ -86,6 +89,7 @@ const state = {
   dom: null,
   selectedId: null,
   xray: true,
+  moveMode: false,
   zoom: 1,
   inspectorView: "tree",
   inspectorCollapsed: false,
@@ -104,6 +108,10 @@ const demoMode = typeof tauriInvoke !== "function";
 let zoomRenderTimer = null;
 let toastTimer = null;
 let paletteItems = [];
+let dragState = null;
+// Timestamp of the last finished box drag, used to swallow the click that
+// follows a pointerup so dragging never opens the inline text editor.
+let moveJustFinishedAt = 0;
 
 // ---------------------------------------------------------------------------
 // Tauri command wrappers
@@ -247,6 +255,24 @@ function bboxToCssPercent(node, mediaBox) {
 function clampPercent(value) {
   if (!Number.isFinite(value)) return 0;
   return Math.min(100, Math.max(0, value));
+}
+
+function bboxArea(node) {
+  const bb = normalizeRect(node?.bbox);
+  return Math.max(0, bb.x1 - bb.x0) * Math.max(0, bb.y1 - bb.y0);
+}
+
+// Smaller boxes get a higher stacking order, so nested elements stay
+// clickable above the larger containers they sit inside.
+function boxZIndex(area, maxArea) {
+  if (!(maxArea > 0)) return 100;
+  const ratio = Math.min(1, Math.max(0, area / maxArea));
+  return 1 + Math.round((1 - ratio) * 99);
+}
+
+function roundTo(value, digits) {
+  const factor = 10 ** digits;
+  return Math.round(value * factor) / factor;
 }
 
 function formatNumber(value) {
@@ -427,8 +453,10 @@ function buildOverlays() {
   el.overlayLayer.replaceChildren();
   el.overlayLayer.hidden = !state.xray || !state.dom;
   const mediaBox = state.dom?.media_box;
+  const nodes = getNodes();
+  const maxArea = nodes.reduce((max, node) => Math.max(max, bboxArea(node)), 0);
 
-  for (const node of getNodes()) {
+  for (const node of nodes) {
     const kind = nodeKind(node);
     const box = bboxToCssPercent(node, mediaBox);
 
@@ -443,6 +471,7 @@ function buildOverlays() {
     overlay.style.top = box.top;
     overlay.style.width = box.width;
     overlay.style.height = box.height;
+    overlay.style.setProperty("--box-z", String(boxZIndex(bboxArea(node), maxArea)));
     if (node.id === state.selectedId) {
       overlay.classList.add("overlay-node--selected");
     }
@@ -457,16 +486,180 @@ function buildOverlays() {
     label.className = "overlay-node-label";
     label.textContent = node.id;
     overlay.append(label);
-    overlay.addEventListener("click", () => selectNode(node.id));
+    overlay.addEventListener("click", () => {
+      if (Date.now() - moveJustFinishedAt < 300) return;
+      selectNode(node.id);
+    });
+    overlay.addEventListener("pointerdown", (event) => startBoxDrag(event, node));
+    overlay.addEventListener("pointermove", onBoxDragMove);
+    overlay.addEventListener("pointerup", (event) => endBoxDrag(event, true));
+    overlay.addEventListener("pointercancel", (event) => endBoxDrag(event, false));
     el.overlayLayer.append(overlay);
   }
 }
 
+function setXray(enabled, options = {}) {
+  state.xray = enabled;
+  el.xrayBtn.setAttribute("aria-pressed", String(enabled));
+  el.overlayLayer.hidden = !enabled || !state.dom;
+  if (options.announce !== false) {
+    setStatus(enabled ? "X-Ray overlay on. Press Tab to toggle it." : "X-Ray overlay off.");
+  }
+}
+
 function toggleXray() {
-  state.xray = !state.xray;
-  el.xrayBtn.setAttribute("aria-pressed", String(state.xray));
-  el.overlayLayer.hidden = !state.xray || !state.dom;
-  setStatus(state.xray ? "X-Ray overlay on. Press Tab to toggle it." : "X-Ray overlay off.");
+  setXray(!state.xray);
+}
+
+// ---------------------------------------------------------------------------
+// Move mode: drag an X-Ray box to reposition its PDF content
+// ---------------------------------------------------------------------------
+
+function setMoveMode(active) {
+  state.moveMode = active;
+  el.moveBtn.setAttribute("aria-pressed", String(active));
+  el.pageWrap.classList.toggle("is-move-mode", active);
+
+  if (active) {
+    // Dragging needs the overlay boxes to hit-test against.
+    if (!state.xray) setXray(true, { announce: false });
+    setStatus(
+      state.dom
+        ? "Move mode (M) — drag any box to reposition"
+        : "Move mode is on. Open a PDF to drag blocks.",
+      "info"
+    );
+    return;
+  }
+
+  cancelBoxDrag();
+  setStatus("Move mode off. Click a block to edit its text.", "info");
+}
+
+function toggleMoveMode() {
+  if (!state.info && !state.moveMode) {
+    setStatus("Open a PDF before using Move mode.", "error");
+    return;
+  }
+  setMoveMode(!state.moveMode);
+}
+
+function startBoxDrag(event, node) {
+  if (!state.moveMode || !state.dom || event.button !== 0) return;
+  const overlay = event.currentTarget;
+  event.preventDefault();
+  if (typeof overlay.setPointerCapture === "function") {
+    overlay.setPointerCapture(event.pointerId);
+  }
+  dragState = {
+    nodeId: node.id,
+    overlay,
+    pointerId: event.pointerId,
+    startX: event.clientX,
+    startY: event.clientY,
+    dx: 0,
+    dy: 0,
+    moved: false,
+  };
+  overlay.classList.add("overlay-node--dragging");
+  el.pageWrap.classList.add("is-dragging");
+}
+
+function onBoxDragMove(event) {
+  if (!dragState || event.pointerId !== dragState.pointerId) return;
+  const dx = event.clientX - dragState.startX;
+  const dy = event.clientY - dragState.startY;
+  dragState.dx = dx;
+  dragState.dy = dy;
+  if (!dragState.moved && Math.hypot(dx, dy) > DRAG_THRESHOLD_PX) {
+    dragState.moved = true;
+  }
+  if (dragState.moved) {
+    // Screen-space preview only; the PDF coordinates are computed on release.
+    dragState.overlay.style.transform = `translate(${dx}px, ${dy}px)`;
+  }
+}
+
+async function endBoxDrag(event, commit) {
+  if (!dragState || event.pointerId !== dragState.pointerId) return;
+  const drag = dragState;
+  dragState = null;
+  drag.overlay.classList.remove("overlay-node--dragging");
+  el.pageWrap.classList.remove("is-dragging");
+  if (typeof drag.overlay.hasPointerCapture === "function" &&
+      drag.overlay.hasPointerCapture(event.pointerId)) {
+    drag.overlay.releasePointerCapture(event.pointerId);
+  }
+  if (!drag.moved) return;
+
+  moveJustFinishedAt = Date.now();
+  if (!commit) {
+    drag.overlay.style.transform = "";
+    return;
+  }
+  await moveNode(drag.nodeId, drag.dx, drag.dy);
+}
+
+function cancelBoxDrag() {
+  if (!dragState) return;
+  dragState.overlay.classList.remove("overlay-node--dragging");
+  dragState.overlay.style.transform = "";
+  dragState = null;
+  el.pageWrap.classList.remove("is-dragging");
+}
+
+async function moveNode(nodeId, dxPx, dyPx) {
+  const dom = state.dom;
+  const rect = el.pageImage.getBoundingClientRect();
+  const mb = normalizeRect(dom?.media_box);
+  const pageWidth = mb.x1 - mb.x0 > 0 ? mb.x1 - mb.x0 : 612;
+  const pageHeight = mb.y1 - mb.y0 > 0 ? mb.y1 - mb.y0 : 792;
+  if (!dom || rect.width <= 0 || rect.height <= 0) {
+    buildOverlays();
+    return;
+  }
+
+  // Rendered pixels to PDF user-space points. PDF Y grows upward, so a
+  // downward drag (positive dyPx) must become a negative dyPdf.
+  const dxPdf = roundTo(dxPx * (pageWidth / rect.width), 2);
+  const dyPdf = roundTo(-dyPx * (pageHeight / rect.height), 2);
+
+  setLoading(true);
+  try {
+    const report = await invokeApplyEdits(
+      state.page,
+      [{ op: "move_node", node_id: nodeId, dx: dxPdf, dy: dyPdf }],
+      false
+    );
+    const warnings = Array.isArray(report?.warnings) ? report.warnings : [];
+
+    clearSearch();
+    state.dom = await invokeInspectPage(state.page);
+    const renderResult = await renderCurrentPage({ livePreview: true });
+    buildOverlays();
+    buildInspector();
+    if (state.selectedId) selectNode(state.selectedId, { keepReport: true });
+
+    const moved = `Moved ${nodeId} by ${formatNumber(dxPdf)}, ${formatNumber(dyPdf)} pt`;
+    const suffix =
+      renderResult === "live"
+        ? "Live preview updated; Save to write the PDF file."
+        : renderResult === "fallback"
+          ? "Live preview unavailable, showing the original page; Save to write the PDF file."
+          : "Could not render the page; Save to write the PDF file.";
+    const warningNote = warnings.length > 0 ? ` ${warnings.length} warning(s).` : "";
+    setStatus(
+      `${moved}. ${suffix}${warningNote}`,
+      renderResult === "live" && warnings.length === 0 ? "success" : "error"
+    );
+    showToast(`${moved}. Save to write the PDF file.`, "success");
+  } catch (error) {
+    // Drop the optimistic transform so boxes match the stored DOM again.
+    buildOverlays();
+    showError(error, "Move failed");
+  } finally {
+    setLoading(false);
+  }
 }
 
 function selectNode(id, options = {}) {
@@ -999,7 +1192,8 @@ function toggleInspector() {
 
 function setZoom(nextZoom) {
   const clamped = Math.min(MAX_ZOOM, Math.max(MIN_ZOOM, nextZoom));
-  state.zoom = Math.round(clamped * 100) / 100;
+  // Snap to 5% steps so wheel and button zoom settle on readable values.
+  state.zoom = Math.round(clamped * 20) / 20;
   el.zoomLabelBtn.textContent = `${Math.round(state.zoom * 100)}%`;
   updatePageSize();
   if (!state.info) return;
@@ -1010,6 +1204,14 @@ function setZoom(nextZoom) {
   }, 250);
 }
 
+// Ctrl+wheel (and trackpad pinch) zooms the page instead of the web view.
+function onStageWheel(event) {
+  if (!event.ctrlKey || !state.info) return;
+  event.preventDefault();
+  const delta = event.deltaY < 0 ? ZOOM_STEP : -ZOOM_STEP;
+  setZoom(state.zoom + delta);
+}
+
 function updateTopBar() {
   const hasDoc = Boolean(state.info);
   el.pageLabel.textContent = hasDoc ? `Page ${state.page} of ${state.totalPages}` : "Page 0 of 0";
@@ -1018,6 +1220,7 @@ function updateTopBar() {
   el.zoomOutBtn.disabled = !hasDoc;
   el.zoomInBtn.disabled = !hasDoc;
   el.zoomLabelBtn.disabled = !hasDoc;
+  el.moveBtn.disabled = !hasDoc;
   el.saveBtn.disabled = !hasDoc;
   el.undoBtn.disabled = !hasDoc;
   el.openBtn.disabled = false;
@@ -1159,16 +1362,22 @@ function getPaletteActions() {
       run: toggleXray,
     },
     {
+      id: "toggle-move",
+      label: "Toggle Move Mode",
+      hint: "M",
+      run: toggleMoveMode,
+    },
+    {
       id: "zoom-in",
       label: "Zoom in",
       hint: "+10%",
-      run: () => setZoom(state.zoom + 0.1),
+      run: () => setZoom(state.zoom + ZOOM_STEP),
     },
     {
       id: "zoom-out",
       label: "Zoom out",
       hint: "-10%",
-      run: () => setZoom(state.zoom - 0.1),
+      run: () => setZoom(state.zoom - ZOOM_STEP),
     },
     {
       id: "zoom-reset",
@@ -1343,6 +1552,19 @@ function onGlobalKeyDown(event) {
     return;
   }
 
+  if (
+    event.key.toLowerCase() === "m" &&
+    !event.ctrlKey &&
+    !event.altKey &&
+    !event.metaKey &&
+    !state.paletteOpen &&
+    !isEditableTarget(event.target)
+  ) {
+    event.preventDefault();
+    toggleMoveMode();
+    return;
+  }
+
   if (event.key === "Tab" && !state.paletteOpen && !isEditableTarget(event.target)) {
     event.preventDefault();
     toggleXray();
@@ -1350,7 +1572,9 @@ function onGlobalKeyDown(event) {
   }
 
   if (event.key === "Escape") {
-    if (state.paletteOpen) {
+    if (dragState) {
+      cancelBoxDrag();
+    } else if (state.paletteOpen) {
       closePalette();
     } else if (!el.saveMenu.hidden) {
       closeSaveMenu();
@@ -1486,9 +1710,35 @@ function applyDemoEdits(page, ops, dryRun) {
   const warnings = [];
   let snapshotPushed = false;
 
+  const snapshotOnce = () => {
+    if (snapshotPushed || dryRun) return;
+    getDemoUndoStack(page).push(JSON.parse(JSON.stringify(dom)));
+    snapshotPushed = true;
+  };
+
   for (const op of ops) {
+    if (op.op === "move_node") {
+      const node = dom.nodes.find((candidate) => candidate.id === op.node_id);
+      if (!node) {
+        throw new Error(`node not found: ${op.node_id}`);
+      }
+      const bb = normalizeRect(node.bbox);
+      const dx = Number(op.dx ?? 0);
+      const dy = Number(op.dy ?? 0);
+      if (!dryRun) {
+        snapshotOnce();
+        node.bbox = {
+          x0: bb.x0 + dx,
+          y0: bb.y0 + dy,
+          x1: bb.x1 + dx,
+          y1: bb.y1 + dy,
+        };
+      }
+      continue;
+    }
+
     if (op.op !== "replace_text") {
-      throw new Error(`Demo mode supports replace_text only, got ${op.op}`);
+      throw new Error(`Demo mode supports replace_text and move_node only, got ${op.op}`);
     }
     const node = dom.nodes.find((candidate) => candidate.id === op.node_id);
     if (!node) {
@@ -1502,10 +1752,7 @@ function applyDemoEdits(page, ops, dryRun) {
       });
     }
     if (!dryRun) {
-      if (!snapshotPushed) {
-        getDemoUndoStack(page).push(JSON.parse(JSON.stringify(dom)));
-        snapshotPushed = true;
-      }
+      snapshotOnce();
       node.text = op.text;
     }
   }
@@ -1640,11 +1887,13 @@ function wireEvents() {
   el.prevPageBtn.addEventListener("click", () => goToPage(state.page - 1));
   el.nextPageBtn.addEventListener("click", () => goToPage(state.page + 1));
 
-  el.zoomOutBtn.addEventListener("click", () => setZoom(state.zoom - 0.1));
-  el.zoomInBtn.addEventListener("click", () => setZoom(state.zoom + 0.1));
+  el.zoomOutBtn.addEventListener("click", () => setZoom(state.zoom - ZOOM_STEP));
+  el.zoomInBtn.addEventListener("click", () => setZoom(state.zoom + ZOOM_STEP));
   el.zoomLabelBtn.addEventListener("click", () => setZoom(1));
+  el.stageScroll.addEventListener("wheel", onStageWheel, { passive: false });
 
   el.xrayBtn.addEventListener("click", toggleXray);
+  el.moveBtn.addEventListener("click", toggleMoveMode);
 
   el.inspectorBtn.addEventListener("click", toggleInspector);
   el.inspectorCollapseBtn.addEventListener("click", () => setInspectorCollapsed(true));

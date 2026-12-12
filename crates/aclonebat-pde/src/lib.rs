@@ -6,7 +6,10 @@ use lopdf::{Document, Encoding, Object, ObjectId};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
+pub mod move_ops;
 pub mod redact;
+
+pub use move_ops::move_page_ops;
 
 #[derive(Debug, Error)]
 pub enum PdeError {

@@ -20,6 +20,7 @@ dependencies = [
  "aclonebat-cos",
  "aclonebat-dissect",
  "aclonebat-edit",
+ "aclonebat-ocr",
  "aclonebat-pde",
  "aclonebat-render",
  "serde",
@@ -62,6 +63,16 @@ dependencies = [
  "anyhow",
  "serde",
  "serde_json",
+]
+
+[[package]]
+name = "aclonebat-ocr"
+version = "0.1.0"
+dependencies = [
+ "aclonebat-dissect",
+ "aclonebat-pde",
+ "serde",
+ "thiserror",
 ]
 
 [[package]]
