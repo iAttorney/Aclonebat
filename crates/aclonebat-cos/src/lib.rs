@@ -207,3 +207,123 @@ fn dict_string(dict: &lopdf::Dictionary, key: &[u8]) -> Option<String> {
     let bytes = dict.get(key).ok()?.as_str().ok()?;
     Some(String::from_utf8_lossy(bytes).into_owned())
 }
+
+#[cfg(test)]
+mod tests {
+    use lopdf::{Document, Dictionary, dictionary};
+
+    use super::*;
+
+    /// One-page document whose `/Pages` node carries `pages_attrs` and whose
+    /// page inherits all of them.
+    fn doc_with(pages_attrs: Dictionary) -> CosDocument {
+        let mut doc = Document::with_version("1.5");
+        let pages_id = doc.new_object_id();
+        let page_id = doc.add_object(dictionary! {
+            "Type" => "Page",
+            "Parent" => pages_id,
+        });
+        let mut pages = dictionary! {
+            "Type" => "Pages",
+            "Kids" => vec![page_id.into()],
+            "Count" => 1,
+        };
+        for (key, value) in pages_attrs.iter() {
+            pages.set(key.clone(), value.clone());
+        }
+        doc.set_object(pages_id, pages);
+        let catalog_id = doc.add_object(dictionary! {
+            "Type" => "Catalog",
+            "Pages" => pages_id,
+        });
+        doc.trailer.set("Root", catalog_id);
+
+        let mut bytes = Vec::new();
+        doc.save_to(&mut bytes).expect("document should save");
+        CosDocument::from_bytes(&bytes).expect("document should reload")
+    }
+
+    #[test]
+    fn inherited_boxes_and_rotation_come_from_the_pages_node() {
+        let doc = doc_with(dictionary! {
+            "MediaBox" => vec![0.into(), 0.into(), 600.into(), 800.into()],
+            "CropBox" => vec![10.into(), 10.into(), 590.into(), 790.into()],
+            "Rotate" => 90,
+        });
+        assert_eq!(
+            doc.page_media_box(1).expect("page 1 should exist"),
+            [0.0, 0.0, 600.0, 800.0]
+        );
+        assert_eq!(
+            doc.page_crop_box(1).expect("page 1 should exist"),
+            [10.0, 10.0, 590.0, 790.0]
+        );
+        assert_eq!(doc.page_rotation(1).expect("page 1 should exist"), 90);
+    }
+
+    #[test]
+    fn crop_box_is_clipped_to_the_media_box() {
+        let doc = doc_with(dictionary! {
+            "MediaBox" => vec![0.into(), 0.into(), 600.into(), 800.into()],
+            "CropBox" => vec![(-20).into(), (-20).into(), 700.into(), 900.into()],
+        });
+        assert_eq!(
+            doc.page_crop_box(1).expect("page 1 should exist"),
+            [0.0, 0.0, 600.0, 800.0]
+        );
+    }
+
+    #[test]
+    fn malformed_or_disjoint_crop_box_falls_back_to_the_media_box() {
+        let malformed = doc_with(dictionary! {
+            "MediaBox" => vec![0.into(), 0.into(), 600.into(), 800.into()],
+            "CropBox" => vec![10.into(), 10.into(), 590.into()],
+        });
+        assert_eq!(
+            malformed.page_crop_box(1).expect("page 1 should exist"),
+            [0.0, 0.0, 600.0, 800.0]
+        );
+
+        let elsewhere = doc_with(dictionary! {
+            "MediaBox" => vec![0.into(), 0.into(), 600.into(), 800.into()],
+            "CropBox" => vec![700.into(), 900.into(), 800.into(), 1000.into()],
+        });
+        assert_eq!(
+            elsewhere.page_crop_box(1).expect("page 1 should exist"),
+            [0.0, 0.0, 600.0, 800.0]
+        );
+    }
+
+    #[test]
+    fn missing_boxes_default_to_us_letter() {
+        let doc = doc_with(Dictionary::new());
+        assert_eq!(
+            doc.page_media_box(1).expect("page 1 should exist"),
+            [0.0, 0.0, 612.0, 792.0]
+        );
+        assert_eq!(
+            doc.page_crop_box(1).expect("page 1 should exist"),
+            [0.0, 0.0, 612.0, 792.0]
+        );
+        assert_eq!(doc.page_rotation(1).expect("page 1 should exist"), 0);
+    }
+
+    #[test]
+    fn rotation_is_normalised_to_a_quarter_turn() {
+        for (rotate, expected) in [(-90, 270), (450, 90), (180, 180), (45, 0)] {
+            let doc = doc_with(dictionary! { "Rotate" => rotate });
+            assert_eq!(
+                doc.page_rotation(1).expect("page 1 should exist"),
+                expected,
+                "rotate {rotate}"
+            );
+        }
+    }
+
+    #[test]
+    fn page_number_out_of_range_is_an_error() {
+        let doc = doc_with(Dictionary::new());
+        assert!(doc.page_media_box(2).is_err());
+        assert!(doc.page_id(0).is_err());
+    }
+}

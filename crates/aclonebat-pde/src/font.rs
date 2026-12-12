@@ -6,9 +6,10 @@
 
 use std::cell::OnceCell;
 use std::collections::{BTreeMap, HashMap};
+use std::rc::Rc;
 
 use lopdf::content::Content;
-use lopdf::{Dictionary, Document, Encoding, Object};
+use lopdf::{Dictionary, Document, Encoding, Object, ObjectId};
 
 /// Fallback advance (fraction of the font size) when a font has no widths.
 pub(crate) const ESTIMATED_ADVANCE: f32 = 0.55;
@@ -220,6 +221,78 @@ impl FontInfo {
     }
 }
 
+/// Horizontal advance (in unscaled text space) of one shown byte string.
+///
+/// Implements the PDF glyph-displacement formula
+/// `(w0 * font_size + char_spacing + word_spacing) * h_scale`, where
+/// `word_spacing` only applies to the single-byte space code.
+pub(crate) fn string_advance(
+    font: &FontInfo,
+    bytes: &[u8],
+    font_size: f32,
+    char_spacing: f32,
+    word_spacing: f32,
+    h_scale: f32,
+) -> f32 {
+    let mut advance = 0.0;
+    for code in font.codes(bytes) {
+        let width = font.advance(code).unwrap_or(ESTIMATED_ADVANCE);
+        let word = if code == 32 && !font.is_two_byte() {
+            word_spacing
+        } else {
+            0.0
+        };
+        advance += (width * font_size + char_spacing + word) * h_scale;
+    }
+    advance
+}
+
+/// Horizontal advance (in unscaled text space) produced by one `TJ`
+/// adjustment number: thousandths of an em, positive numbers tighten.
+pub(crate) fn kern_advance(kern: f32, font_size: f32, h_scale: f32) -> f32 {
+    -kern / 1000.0 * font_size * h_scale
+}
+
+/// Resolves font resource names to cached [`FontInfo`]s while interpreting a
+/// page or rewriting its content stream.
+pub(crate) struct FontResolver<'a> {
+    doc: &'a Document,
+    cache: HashMap<ObjectId, Rc<FontInfo>>,
+}
+
+impl<'a> FontResolver<'a> {
+    pub(crate) fn new(doc: &'a Document) -> Self {
+        Self {
+            doc,
+            cache: HashMap::new(),
+        }
+    }
+
+    /// Looks up `/Font/<name>` in `resources`; returns `None` when the font is
+    /// missing (callers then fall back to [`FontInfo::unknown`]).
+    pub(crate) fn resolve(
+        &mut self,
+        resources: Option<&'a Dictionary>,
+        name: &[u8],
+    ) -> Option<Rc<FontInfo>> {
+        let font_entries = resources?.get(b"Font").ok()?;
+        let fonts = deref(self.doc, font_entries).as_dict().ok()?;
+        let entry = fonts.get(name).ok()?;
+        let name_str = String::from_utf8_lossy(name).into_owned();
+        if let Object::Reference(id) = entry {
+            if let Some(font) = self.cache.get(id) {
+                return Some(font.clone());
+            }
+            let dict = self.doc.get_dictionary(*id).ok()?;
+            let font = Rc::new(FontInfo::load(self.doc, &name_str, dict));
+            self.cache.insert(*id, font.clone());
+            return Some(font);
+        }
+        let dict = entry.as_dict().ok()?;
+        Some(Rc::new(FontInfo::load(self.doc, &name_str, dict)))
+    }
+}
+
 fn single_char(text: &str) -> Option<char> {
     let mut chars = text.chars();
     let ch = chars.next()?;
@@ -398,14 +471,14 @@ fn parse_to_unicode(bytes: &[u8]) -> BTreeMap<u32, String> {
     for op in &content.operations {
         match op.operator.as_str() {
             "endbfchar" => {
-                for pair in op.operands.chunks_exact(2) {
+                for pair in op.operands.as_chunks::<2>().0 {
                     if let (Ok(src), Ok(dst)) = (pair[0].as_str(), pair[1].as_str()) {
                         map.insert(be_code(src), utf16be(dst));
                     }
                 }
             }
             "endbfrange" => {
-                for triple in op.operands.chunks_exact(3) {
+                for triple in op.operands.as_chunks::<3>().0 {
                     let (Ok(lo), Ok(hi)) = (triple[0].as_str(), triple[1].as_str()) else {
                         continue;
                     };
@@ -424,7 +497,9 @@ fn parse_to_unicode(bytes: &[u8]) -> BTreeMap<u32, String> {
                         other => {
                             let Ok(dst) = other.as_str() else { continue };
                             let mut units: Vec<u16> = dst
-                                .chunks_exact(2)
+                                .as_chunks::<2>()
+                                .0
+                                .iter()
                                 .map(|c| u16::from_be_bytes([c[0], c[1]]))
                                 .collect();
                             let Some(last) = units.last().copied() else {
@@ -455,7 +530,9 @@ fn be_code(bytes: &[u8]) -> u32 {
 
 fn utf16be(bytes: &[u8]) -> String {
     let units: Vec<u16> = bytes
-        .chunks_exact(2)
+        .as_chunks::<2>()
+        .0
+        .iter()
         .map(|c| u16::from_be_bytes([c[0], c[1]]))
         .collect();
     String::from_utf16_lossy(&units)
@@ -644,6 +721,29 @@ mod tests {
         assert_eq!(info.decode(b"AB"), "éB");
         assert_eq!(info.encode("éB"), Ok(vec![65, 66]));
         assert_eq!(info.encode("\u{4E2D}"), Err('\u{4E2D}'));
+    }
+
+    #[test]
+    fn widths_and_spacing_drive_the_advance() {
+        let doc = Document::with_version("1.5");
+        // Advances 500 and 250 -> 0.5 em and 0.25 em at size 10.
+        let font = dictionary! {
+            "Type" => "Font",
+            "Subtype" => "Type1",
+            "Encoding" => "WinAnsiEncoding",
+            "FirstChar" => 65,
+            "Widths" => vec![500.into(), 250.into()],
+        };
+        let info = FontInfo::load(&doc, "F1", &font);
+        assert_eq!(info.advance(65), Some(0.5));
+        // Code 67 is outside /Widths: falls back to MissingWidth (0).
+        assert_eq!(info.advance(67), Some(0.0));
+        assert_eq!(string_advance(&info, b"AB", 10.0, 0.0, 0.0, 1.0), 7.5);
+        // Character spacing adds to every glyph, word spacing to spaces only.
+        assert_eq!(string_advance(&info, b"A B", 10.0, 1.0, 2.0, 1.0), 12.5);
+        // Horizontal scaling scales the whole displacement.
+        assert_eq!(string_advance(&info, b"AB", 10.0, 0.0, 0.0, 0.5), 3.75);
+        assert_eq!(kern_advance(-250.0, 10.0, 1.0), 2.5);
     }
 
     #[test]
