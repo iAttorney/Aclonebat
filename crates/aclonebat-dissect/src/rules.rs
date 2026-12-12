@@ -49,23 +49,12 @@ impl Rules {
         let mut horizontal = Vec::new();
         let mut vertical = Vec::new();
         for path in paths {
-            if path.stroked {
-                for segment in &path.segments {
-                    classify_segment(*segment, &mut horizontal, &mut vertical);
-                }
-            }
-            if path.filled {
-                classify_thin_fill(path.bbox, &mut horizontal, &mut vertical);
-            }
+            classify_path(path, &mut horizontal, &mut vertical);
         }
         Self {
             horizontal: merge_collinear(horizontal),
             vertical: merge_collinear(vertical),
         }
-    }
-
-    pub fn is_empty(&self) -> bool {
-        self.horizontal.is_empty() && self.vertical.is_empty()
     }
 
     /// True when a vertical rule lies strictly between `x_lo` and `x_hi` and
@@ -90,35 +79,15 @@ impl Rules {
         let y_lo = lower.y0 + lower_size * 0.5;
         let y_hi = upper.y0 + upper_size * 0.15;
         let (x_lo, x_hi) = shared_span(upper.x0, upper.x1, lower.x0, lower.x1);
-        in_pos_range(&self.horizontal, y_lo, y_hi).iter().any(|rule| {
-            let underline = rule.pos >= upper.y0 - upper_size * 0.3
-                && rule.lo >= upper.x0 - 2.0
-                && rule.hi <= upper.x1 + 2.0;
-            let need = (x_hi - x_lo).min(rule.len()) * HORIZONTAL_COVERAGE;
-            !underline && rule.overlap(x_lo, x_hi) > 0.0 && rule.overlap(x_lo, x_hi) >= need
-        })
-    }
-
-    /// True when a rule lies in the gap between two disjoint boxes: a
-    /// vertical rule between side-by-side boxes, or a horizontal rule between
-    /// stacked boxes.
-    pub fn separates_boxes(&self, a: Rect, b: Rect) -> bool {
-        let (left, right) = if a.x0 <= b.x0 { (a, b) } else { (b, a) };
-        if left.x1 <= right.x0 {
-            let (y_lo, y_hi) = shared_span(a.y0, a.y1, b.y0, b.y1);
-            if self.vertical_between(left.x1 - 1.0, right.x0 + 1.0, y_lo, y_hi) {
-                return true;
-            }
-        }
-        let (upper, lower) = if a.y0 >= b.y0 { (a, b) } else { (b, a) };
-        if lower.y1 <= upper.y0 {
-            let (x_lo, x_hi) = shared_span(a.x0, a.x1, b.x0, b.x1);
-            let need = (x_hi - x_lo) * HORIZONTAL_COVERAGE;
-            return in_pos_range(&self.horizontal, lower.y1 - 1.0, upper.y0 + 1.0)
-                .iter()
-                .any(|rule| rule.overlap(x_lo, x_hi) > 0.0 && rule.overlap(x_lo, x_hi) >= need);
-        }
-        false
+        in_pos_range(&self.horizontal, y_lo, y_hi)
+            .iter()
+            .any(|rule| {
+                let underline = rule.pos >= upper.y0 - upper_size * 0.3
+                    && rule.lo >= upper.x0 - 2.0
+                    && rule.hi <= upper.x1 + 2.0;
+                let need = (x_hi - x_lo).min(rule.len()) * HORIZONTAL_COVERAGE;
+                !underline && rule.overlap(x_lo, x_hi) > 0.0 && rule.overlap(x_lo, x_hi) >= need
+            })
     }
 }
 
@@ -138,6 +107,29 @@ pub(crate) fn in_pos_range(rules: &[Rule], lo: f32, hi: f32) -> &[Rule] {
     let start = rules.partition_point(|rule| rule.pos <= lo);
     let end = rules.partition_point(|rule| rule.pos < hi).max(start);
     &rules[start..end]
+}
+
+/// Classifies one path's axis-aligned paint into `horizontal`/`vertical`
+/// candidate rules. Diagonals, curve chords and thick fills add none.
+fn classify_path(path: &PathElement, horizontal: &mut Vec<Rule>, vertical: &mut Vec<Rule>) {
+    if path.stroked {
+        for segment in &path.segments {
+            classify_segment(*segment, horizontal, vertical);
+        }
+    }
+    if path.filled {
+        classify_thin_fill(path.bbox, horizontal, vertical);
+    }
+}
+
+/// True when the path paints at least one axis-aligned rule (a long straight
+/// stroke or a thin fill). Such paths are barriers and never become a
+/// `Graphic` node.
+pub(crate) fn path_is_rule(path: &PathElement) -> bool {
+    let mut horizontal = Vec::new();
+    let mut vertical = Vec::new();
+    classify_path(path, &mut horizontal, &mut vertical);
+    !horizontal.is_empty() || !vertical.is_empty()
 }
 
 fn classify_segment(segment: [f32; 4], horizontal: &mut Vec<Rule>, vertical: &mut Vec<Rule>) {

@@ -3,8 +3,7 @@
 use aclonebat_pde::{PathElement, Rect};
 use rstar::{AABB, RTree, RTreeObject};
 
-use crate::tables::UnionFind;
-use crate::{DomNode, NodeKind, area};
+use crate::{DomNode, NodeKind, UnionFind, area};
 
 /// Paths whose boxes are at most this far apart (pt) join one graphic.
 const CLUSTER_GAP: f32 = 4.0;
@@ -86,7 +85,9 @@ pub(crate) fn graphic_nodes(paths: &[&PathElement], view_box: Rect) -> Vec<DomNo
         let envelope = expanded_envelope(path.bbox, half_gap);
         for other in tree.locate_in_envelope_intersecting(&envelope) {
             let candidate = paths[other.idx];
-            if other.idx != idx && !is_large(candidate) && cluster_key(candidate) == cluster_key(path)
+            if other.idx != idx
+                && !is_large(candidate)
+                && cluster_key(candidate) == cluster_key(path)
             {
                 uf.union(idx, other.idx);
             }
@@ -106,7 +107,11 @@ pub(crate) fn graphic_nodes(paths: &[&PathElement], view_box: Rect) -> Vec<DomNo
         }
         let cluster = &mut clusters[root_to_cluster[root]];
         cluster.bbox = cluster.bbox.union(path.bbox);
-        cluster.ops.push(path.op_index);
+        // Form XObject paint is addressed by the page-level `Do`, so it is
+        // read-only and contributes no editable op index.
+        if !path.in_form {
+            cluster.ops.push(path.op_index);
+        }
     }
 
     let clusters = cap_clusters(clusters);
@@ -139,15 +144,13 @@ fn cap_clusters(mut clusters: Vec<Cluster>) -> Vec<Cluster> {
     let center = |r: Rect| ((r.x0 + r.x1) / 2.0, (r.y0 + r.y1) / 2.0);
     for small in overflow {
         let (sx, sy) = center(small.bbox);
-        let nearest = clusters
-            .iter_mut()
-            .min_by(|a, b| {
-                let (ax, ay) = center(a.bbox);
-                let (bx, by) = center(b.bbox);
-                let da = (ax - sx).powi(2) + (ay - sy).powi(2);
-                let db = (bx - sx).powi(2) + (by - sy).powi(2);
-                da.total_cmp(&db)
-            });
+        let nearest = clusters.iter_mut().min_by(|a, b| {
+            let (ax, ay) = center(a.bbox);
+            let (bx, by) = center(b.bbox);
+            let da = (ax - sx).powi(2) + (ay - sy).powi(2);
+            let db = (bx - sx).powi(2) + (by - sy).powi(2);
+            da.total_cmp(&db)
+        });
         if let Some(target) = nearest {
             target.bbox = target.bbox.union(small.bbox);
             target.ops.extend(small.ops);

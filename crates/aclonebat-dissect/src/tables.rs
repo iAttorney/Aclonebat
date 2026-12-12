@@ -1,16 +1,15 @@
 //! Table detection: ruled grids built from rules, and whitespace-aligned
-//! tables built from line segments. Both emit a `Table` node with one
-//! `TableCell` child per cell.
+//! tables built from line segments. Both emit a `Table` node whose `cells`
+//! grid carries the content, followed by one `TableCell` child per non-empty
+//! cell.
 
 use std::collections::{BTreeMap, HashSet};
 
 use aclonebat_pde::{PathElement, Rect, TextRun};
 
-use crate::lines::{
-    Line, dominant_run, group_runs_into_lines, sort_reading_order, union_bbox,
-};
+use crate::lines::{Line, dominant_run, group_runs_into_lines, sort_reading_order, union_bbox};
 use crate::rules::{Rule, Rules};
-use crate::{DomNode, NodeGroup, NodeKind, TextStyle};
+use crate::{DomNode, NodeGroup, NodeKind, TextStyle, UnionFind};
 
 /// Rules whose ends are this close (pt) to another rule are connected.
 const CONNECT_TOLERANCE: f32 = 2.0;
@@ -20,34 +19,6 @@ const GRID_TOLERANCE: f32 = 3.0;
 const BOUNDARY_COVERAGE: f32 = 0.5;
 /// Paths within this distance (pt) of a grid's box belong to the table.
 const BORDER_MARGIN: f32 = 2.0;
-
-/// Minimal union-find over dense indices.
-pub(crate) struct UnionFind {
-    parent: Vec<usize>,
-}
-
-impl UnionFind {
-    pub fn new(len: usize) -> Self {
-        Self {
-            parent: (0..len).collect(),
-        }
-    }
-
-    pub fn find(&mut self, mut idx: usize) -> usize {
-        while self.parent[idx] != idx {
-            self.parent[idx] = self.parent[self.parent[idx]];
-            idx = self.parent[idx];
-        }
-        idx
-    }
-
-    pub fn union(&mut self, a: usize, b: usize) {
-        let (ra, rb) = (self.find(a), self.find(b));
-        if ra != rb {
-            self.parent[ra.max(rb)] = ra.min(rb);
-        }
-    }
-}
 
 /// One table cell before it becomes a `TableCell` node.
 struct CellInput<'a> {
@@ -75,6 +46,7 @@ fn cell_content(mut runs: Vec<&TextRun>) -> CellContent {
         };
     }
     sort_reading_order(&mut runs);
+    // A cell's own rectangle is its boundary, so rules never split its text.
     let lines = group_runs_into_lines(&runs, &Rules::default());
     let text = lines
         .iter()
@@ -98,7 +70,8 @@ fn cell_content(mut runs: Vec<&TextRun>) -> CellContent {
 }
 
 /// Builds the table node and its cell children. `cells` must be row-major.
-/// Cells without text and without a ruled rectangle are not emitted.
+/// Empty cells fill the grid but get no child node: there is no content to
+/// address or select.
 fn table_group(
     cells: Vec<CellInput>,
     rows: usize,
@@ -111,10 +84,10 @@ fn table_group(
     let mut ops: Vec<usize> = Vec::new();
     for cell in cells {
         let content = cell_content(cell.runs);
+        grid[cell.row][cell.col] = content.text.clone();
         let Some(cell_bbox) = cell.rect.or(content.bbox) else {
             continue;
         };
-        grid[cell.row][cell.col] = content.text.clone();
         ops.extend(content.ops.iter().copied());
         children.push(DomNode {
             // Prefixed with the table id once ids are assigned.
@@ -212,9 +185,7 @@ fn nearest_index(sorted_asc: &[f32], value: f32) -> usize {
     let idx = sorted_asc.partition_point(|&v| v < value);
     if idx == 0 {
         0
-    } else if idx == sorted_asc.len() {
-        idx - 1
-    } else if value - sorted_asc[idx - 1] <= sorted_asc[idx] - value {
+    } else if idx == sorted_asc.len() || value - sorted_asc[idx - 1] <= sorted_asc[idx] - value {
         idx - 1
     } else {
         idx
@@ -436,7 +407,8 @@ fn row_columns(line: &Line, starts: &[f32], tolerance: f32) -> Option<Vec<usize>
     let mut next = 0usize;
     let mut columns = Vec::with_capacity(line.segments.len());
     for segment in &line.segments {
-        let col = (next..starts.len()).find(|&idx| (segment.bbox.x0 - starts[idx]).abs() <= tolerance)?;
+        let col =
+            (next..starts.len()).find(|&idx| (segment.bbox.x0 - starts[idx]).abs() <= tolerance)?;
         columns.push(col);
         next = col + 1;
     }
@@ -463,14 +435,11 @@ fn continuation_columns(line: &Line, starts: &[f32], tolerance: f32) -> Option<V
 
 /// Two-segment rows split by a clean gutter whose segments are long text
 /// lines are column text, not a two-column table.
-fn is_column_text_rows<'b>(
-    mut rows: impl Iterator<Item = &'b Line<'b>>,
-    gutter: Option<(f32, f32)>,
-) -> bool {
+fn is_column_text_rows(rows: &[&Line<'_>], gutter: Option<(f32, f32)>) -> bool {
     let Some((gutter_left, gutter_right)) = gutter else {
         return false;
     };
-    rows.all(|row| {
+    rows.iter().all(|row| {
         let segments = &row.segments;
         segments.len() == 2
             && segments[0].bbox.x1 <= gutter_left
@@ -487,7 +456,7 @@ fn is_column_text_rows<'b>(
 type WsRow = Vec<(usize, Vec<usize>)>;
 
 /// Collects the rows of a candidate table whose first row is `lines[first]`.
-fn collect_rows(lines: &[Line], first: usize, starts: &[f32], tolerance: f32) -> Vec<WsRow> {
+fn collect_rows(lines: &[Line<'_>], first: usize, starts: &[f32], tolerance: f32) -> Vec<WsRow> {
     let head = &lines[first];
     let head_columns = (0..head.segments.len()).collect();
     let mut rows: Vec<WsRow> = vec![vec![(first, head_columns)]];
@@ -513,17 +482,28 @@ fn collect_rows(lines: &[Line], first: usize, starts: &[f32], tolerance: f32) ->
             break;
         }
     }
-    // A trailing first-column-only line is more likely the next paragraph
-    // than a wrapped cell.
-    if let Some(row) = rows.last_mut() {
-        while row.len() > 1 && row.last().is_some_and(|(_, cols)| cols.iter().all(|&c| c == 0)) {
+    // Trailing first-column-only lines are more likely the next paragraph
+    // than wrapped cells: drop them, and the whole row when nothing else is
+    // left in it so those lines stay in the flow.
+    while let Some(row) = rows.last_mut() {
+        while row.len() > 1
+            && row
+                .last()
+                .is_some_and(|(_, cols)| cols.iter().all(|&c| c == 0))
+        {
             row.pop();
+        }
+        let only_first_column = row.len() == 1 && row[0].1.iter().all(|&c| c == 0);
+        if only_first_column && rows.len() > 1 {
+            rows.pop();
+        } else {
+            break;
         }
     }
     rows
 }
 
-fn whitespace_table_group(lines: &[Line], rows: &[WsRow], column_count: usize) -> NodeGroup {
+fn whitespace_table_group(lines: &[Line<'_>], rows: &[WsRow], column_count: usize) -> NodeGroup {
     let mut cells = Vec::with_capacity(rows.len() * column_count);
     let mut bbox: Option<Rect> = None;
     for (row_idx, row) in rows.iter().enumerate() {
@@ -535,12 +515,17 @@ fn whitespace_table_group(lines: &[Line], rows: &[WsRow], column_count: usize) -
                 columns[col].extend_from_slice(&line.runs[segment.runs.clone()]);
             }
         }
-        cells.extend(columns.into_iter().enumerate().map(|(col, runs)| CellInput {
-            row: row_idx,
-            col,
-            runs,
-            rect: None,
-        }));
+        cells.extend(
+            columns
+                .into_iter()
+                .enumerate()
+                .map(|(col, runs)| CellInput {
+                    row: row_idx,
+                    col,
+                    runs,
+                    rect: None,
+                }),
+        );
     }
     table_group(
         cells,
@@ -574,8 +559,8 @@ pub(crate) fn extract_whitespace_tables<'a>(
             .last()
             .and_then(|row| row.last())
             .map_or(i + 1, |(idx, _)| idx + 1);
-        let head_lines = rows.iter().map(|row| &lines[row[0].0]);
-        if rows.len() >= 2 && !is_column_text_rows(head_lines, gutter) {
+        let head_lines: Vec<&Line<'_>> = rows.iter().map(|row| &lines[row[0].0]).collect();
+        if rows.len() >= 2 && !is_column_text_rows(&head_lines, gutter) {
             groups.push(whitespace_table_group(&lines, &rows, starts.len()));
             consumed[i..end].fill(true);
             i = end;
