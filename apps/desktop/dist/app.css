@@ -24,7 +24,10 @@
   --success-soft: rgba(92, 199, 143, 0.13);
   --kind-heading: #f5a524;
   --kind-paragraph: #5b8cff;
+  --kind-list-item: #5cc78f;
   --kind-image: #b18cff;
+  --kind-table: #8f9bb3;
+  --kind-graphic: #4fc4cf;
   --radius: 8px;
   --radius-sm: 6px;
   --z-menu: 40;
@@ -329,6 +332,14 @@ button:disabled {
   line-height: 1.5;
 }
 
+.save-error {
+  margin: 8px 0 0;
+  color: var(--danger);
+  font-size: 12.5px;
+  line-height: 1.5;
+  overflow-wrap: anywhere;
+}
+
 .save-actions {
   display: flex;
   gap: 8px;
@@ -470,7 +481,24 @@ button:disabled {
   margin: 0 auto;
   background: #ffffff;
   box-shadow: 0 10px 36px rgba(0, 0, 0, 0.5), 0 2px 8px rgba(0, 0, 0, 0.35);
-  transition: width 140ms var(--ease-out);
+}
+
+/* Zoom preview: app.js scales the wrapper with a transform whose origin sits
+   under the cursor, then commits the new width after an idle delay. The width
+   itself is never transitioned, so the preview and the committed layout agree. */
+.page-wrap.is-zooming {
+  will-change: transform;
+}
+
+/* While the preview is scaled the boxes no longer match the committed layout,
+   so they must not swallow clicks until the new size is committed. */
+.page-wrap.is-zooming .overlay-layer,
+.page-wrap.is-zooming .overlay-node {
+  pointer-events: none;
+}
+
+.page-wrap.is-zooming .overlay-node {
+  transition: none;
 }
 
 .page-image {
@@ -492,28 +520,29 @@ button:disabled {
   border-radius: 2px;
   background: var(--kind-fill, rgba(91, 140, 255, 0.04));
   cursor: pointer;
-  /* --box-z is set by app.js from the bbox area (smaller boxes stack higher). */
+  /* --box-z is set by app.js from the bbox area (smaller boxes stack higher).
+     Hover and selection never raise a box: a raised container would cover the
+     boxes nested inside it and make them unclickable. */
   z-index: var(--box-z, 1);
   transition: background-color 120ms var(--ease-out), border-color 120ms var(--ease-out);
 }
 
 .overlay-node:hover {
   background: var(--kind-fill-hover, rgba(91, 140, 255, 0.16));
-  z-index: calc(var(--box-z, 1) + 500);
 }
 
 .overlay-node:focus-visible {
   outline: 2px solid #ffffff;
   outline-offset: 1px;
-  z-index: calc(var(--box-z, 1) + 500);
 }
 
+/* Selection is drawn with an outline only, so the selected box keeps its
+   stacking order and the boxes nested inside it stay reachable. */
 .overlay-node--selected {
   border-width: 2px;
   outline: 2px solid var(--text);
   outline-offset: 1px;
   background: var(--kind-fill-hover, rgba(91, 140, 255, 0.16));
-  z-index: calc(var(--box-z, 1) + 600);
 }
 
 .overlay-node--search-match {
@@ -528,13 +557,60 @@ button:disabled {
   outline-offset: 1px;
   background: rgba(245, 184, 76, 0.30);
   box-shadow: 0 0 0 3px rgba(245, 184, 76, 0.55);
-  z-index: calc(var(--box-z, 1) + 700);
 }
 
+/* Only the box under the pointer is lifted, and only while it is being dragged. */
 .overlay-node--dragging,
 .overlay-node--dragging:hover {
   z-index: 9999;
   cursor: grabbing;
+}
+
+/* Read-only nodes come from Form XObjects and cannot be edited or moved. */
+.overlay-node--readonly {
+  border-style: dashed;
+}
+
+/* Tables are click-through so their cells stay selectable; only the thin edges
+   hit-test (app.js appends one .overlay-edge span per side). */
+.overlay-edge {
+  position: absolute;
+  display: block;
+  pointer-events: auto;
+}
+
+.overlay-edge:hover {
+  background: var(--kind-fill-hover, rgba(91, 140, 255, 0.16));
+}
+
+.overlay-edge--top,
+.overlay-edge--bottom {
+  left: 0;
+  right: 0;
+  height: 6px;
+}
+
+.overlay-edge--top {
+  top: 0;
+}
+
+.overlay-edge--bottom {
+  bottom: 0;
+}
+
+.overlay-edge--left,
+.overlay-edge--right {
+  top: 0;
+  bottom: 0;
+  width: 6px;
+}
+
+.overlay-edge--left {
+  left: 0;
+}
+
+.overlay-edge--right {
+  right: 0;
 }
 
 /* Labels stay out of the way until a box is hovered, focused, or selected. */
@@ -588,10 +664,57 @@ button:disabled {
   --kind-fill-hover: rgba(91, 140, 255, 0.16);
 }
 
+.overlay-node[data-kind="list_item"] {
+  --kind-color: var(--kind-list-item);
+  --kind-fill: rgba(92, 199, 143, 0.04);
+  --kind-fill-hover: rgba(92, 199, 143, 0.16);
+}
+
 .overlay-node[data-kind="image"] {
   --kind-color: var(--kind-image);
   --kind-fill: rgba(177, 140, 255, 0.04);
   --kind-fill-hover: rgba(177, 140, 255, 0.16);
+}
+
+.overlay-node[data-kind="table"] {
+  --kind-color: var(--kind-table);
+  --kind-fill: transparent;
+  --kind-fill-hover: rgba(143, 155, 179, 0.14);
+  /* The table body must not swallow the clicks meant for its cells. */
+  pointer-events: none;
+  border-style: dashed;
+}
+
+.overlay-node[data-kind="table_cell"] {
+  --kind-color: var(--kind-table);
+  --kind-fill: rgba(143, 155, 179, 0.03);
+  --kind-fill-hover: rgba(143, 155, 179, 0.14);
+  border-color: rgba(143, 155, 179, 0.45);
+}
+
+/* Graphics are faint background furniture: visible, never in the way, and only
+   interactive in Move mode (where the faint boxes become grabbable). */
+.overlay-node[data-kind="graphic"] {
+  --kind-color: var(--kind-graphic);
+  --kind-fill: rgba(79, 196, 207, 0.03);
+  --kind-fill-hover: rgba(79, 196, 207, 0.14);
+  pointer-events: none;
+  border-style: dashed;
+  opacity: 0.28;
+}
+
+.page-wrap.is-move-mode .overlay-node[data-kind="table"],
+.page-wrap.is-move-mode .overlay-node[data-kind="graphic"] {
+  pointer-events: auto;
+  border-style: solid;
+}
+
+.page-wrap.is-move-mode .overlay-node[data-kind="graphic"] {
+  opacity: 0.85;
+}
+
+.page-wrap.is-move-mode .overlay-node[data-kind="graphic"]:hover {
+  opacity: 1;
 }
 
 /* Inline node edit panel */
@@ -654,6 +777,22 @@ button:disabled {
   color: var(--kind-image);
 }
 
+.kind-chip[data-kind="list_item"] {
+  background: rgba(92, 199, 143, 0.16);
+  color: var(--kind-list-item);
+}
+
+.kind-chip[data-kind="table"],
+.kind-chip[data-kind="table_cell"] {
+  background: rgba(143, 155, 179, 0.16);
+  color: var(--kind-table);
+}
+
+.kind-chip[data-kind="graphic"] {
+  background: rgba(79, 196, 207, 0.16);
+  color: var(--kind-graphic);
+}
+
 .edit-meta {
   display: flex;
   flex-wrap: wrap;
@@ -677,6 +816,18 @@ button:disabled {
   margin: 0;
   color: var(--muted);
   font-size: 12.5px;
+}
+
+/* Explains why a node cannot be edited or moved (read-only, no text, ...). */
+.edit-note {
+  margin: 0 0 12px;
+  padding: 8px 10px;
+  border-left: 2px solid var(--border-strong);
+  border-radius: 0 var(--radius-sm) var(--radius-sm) 0;
+  background: var(--panel-2);
+  color: var(--muted);
+  font-size: 12.5px;
+  line-height: 1.5;
 }
 
 .edit-textarea {
@@ -879,7 +1030,11 @@ button:disabled {
 
 .tree-row[data-kind="heading"] .tree-row-kind { color: var(--kind-heading); }
 .tree-row[data-kind="paragraph"] .tree-row-kind { color: var(--kind-paragraph); }
+.tree-row[data-kind="list_item"] .tree-row-kind { color: var(--kind-list-item); }
 .tree-row[data-kind="image"] .tree-row-kind { color: var(--kind-image); }
+.tree-row[data-kind="table"] .tree-row-kind,
+.tree-row[data-kind="table_cell"] .tree-row-kind { color: var(--kind-table); }
+.tree-row[data-kind="graphic"] .tree-row-kind { color: var(--kind-graphic); }
 
 .tree-row-preview {
   display: block;
@@ -888,6 +1043,58 @@ button:disabled {
   text-overflow: ellipsis;
   white-space: nowrap;
   font-size: 12.5px;
+}
+
+/* A table row expands into its cells, indented under a disclosure toggle. */
+.tree-table {
+  margin-bottom: 4px;
+}
+
+.tree-table-head {
+  display: flex;
+  align-items: flex-start;
+  gap: 2px;
+}
+
+.tree-table-head > .tree-row {
+  flex: 1 1 auto;
+  width: auto;
+  min-width: 0;
+  margin-bottom: 0;
+}
+
+.tree-toggle {
+  flex: none;
+  width: 20px;
+  min-height: 26px;
+  margin-top: 1px;
+  padding: 0;
+  border: 0;
+  border-radius: var(--radius-sm);
+  background: transparent;
+  color: var(--faint);
+  font-size: 10px;
+  line-height: 1;
+  transition: transform 120ms var(--ease-out), color 120ms var(--ease-out);
+}
+
+.tree-toggle:hover {
+  color: var(--text);
+  background: var(--panel-2);
+}
+
+.tree-toggle[aria-expanded="true"] {
+  transform: rotate(90deg);
+}
+
+.tree-children {
+  margin: 3px 0 8px 13px;
+  padding-left: 9px;
+  border-left: 1px solid var(--border);
+}
+
+.tree-children .tree-row {
+  margin-bottom: 3px;
 }
 
 .tree-empty {
