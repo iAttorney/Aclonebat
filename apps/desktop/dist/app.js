@@ -85,7 +85,7 @@ const ZOOM_COMMIT_DELAY_MS = 150;
 const LOADING_DELAY_MS = 150;
 const MIN_RENDER_DPI = 36;
 const MAX_RENDER_DPI = 600;
-const MAX_RENDER_PIXELS = 40_000_000;
+const MAX_RENDER_PIXELS = 8_000_000;
 // The overlay canvas only carries the static X-Ray and search highlights, so a
 // modest backing store is enough at any zoom; hover, selection and drag live in
 // DOM rings and never touch a canvas.
@@ -124,7 +124,7 @@ const state = {
   inspectorCollapsed: false,
   paletteOpen: false,
   paletteIndex: 0,
-  pageImageUrl: null,
+  renderedPage: null,
   searchHits: [],
   searchIndex: -1,
   searchQuery: "",
@@ -141,7 +141,7 @@ const demoMode = typeof tauriInvoke !== "function";
 // Request tokens: only the latest response of each kind is applied.
 let domRequestSeq = 0;
 let renderRequestSeq = 0;
-let undoDepthSeq = 0;
+
 let searchSeq = 0;
 
 let toastTimer = null;
@@ -182,26 +182,45 @@ async function invokeOpenPdf(path) {
   return tauriInvoke("open_pdf", { path });
 }
 
-async function invokeInspectPage(page) {
-  if (demoMode) {
-    return cloneDemoDom(page);
-  }
-  return tauriInvoke("inspect_page", { page });
+async function pageCommand(command, args) {
+  const bytes = await tauriInvoke(command, args);
+  const stream = new Blob([bytes]).stream().pipeThrough(new DecompressionStream("gzip"));
+  return new Response(stream).json();
+}
+
+function demoUpdate(page, report = null) {
+  return { dom: cloneDemoDom(page), undo_depth: getDemoUndoStack(page).length, report };
+}
+
+async function invokeInspectPage(page, prefetch = false) {
+  return demoMode ? demoUpdate(page) : pageCommand("inspect_page", { page, prefetch });
 }
 
 async function invokeApplyEdits(page, ops, dryRun) {
-  if (demoMode) {
-    return applyDemoEdits(page, ops, dryRun);
-  }
-  return tauriInvoke("apply_edits", { page, ops, dryRun });
+  cancelPrefetch();
+  const originalInfo = state.info;
+  const update = demoMode ? demoUpdate(page, applyDemoEdits(page, ops, dryRun))
+    : await pageCommand("apply_edits", { page, ops, dryRun });
+  if (state.info !== originalInfo) throw new Error("The open document changed during the edit.");
+  if (!dryRun) installMutation(page, update);
+  return update.report;
 }
 
-// Resolves to PNG bytes (ArrayBuffer, Uint8Array, number[]) or a Blob in demo mode.
-async function invokeRenderPagePng(page, dpi) {
-  if (demoMode) {
-    return renderDemoPagePng(page, dpi);
-  }
-  return tauriInvoke("render_page_png", { page, dpi });
+async function fetchFrame(page, dpi, prefetch = false, region = null) {
+  if (demoMode) return renderDemoPage(page, dpi);
+  const bytes = await tauriInvoke("render_page", { page, dpi, prefetch, region });
+  const size = bytes.byteLength - 4;
+  const width = new DataView(bytes).getUint32(size, true);
+  const height = size / (4 * width);
+  if (!width || !Number.isInteger(height) || height <= 0) throw new Error("Invalid display frame");
+  const pixels = new ImageData(new Uint8ClampedArray(bytes, 0, size), width, height);
+  // Form pages can return a full frame even for a region request.
+  if (region && width === region[2] && height === region[3]) return pixels;
+  const frame = document.createElement("canvas");
+  frame.width = width;
+  frame.height = height;
+  frame.getContext("2d").putImageData(pixels, 0, 0);
+  return frame;
 }
 
 async function invokeSavePdf(outputPath, compact) {
@@ -212,17 +231,12 @@ async function invokeSavePdf(outputPath, compact) {
 }
 
 async function invokeUndoPage(page) {
+  cancelPrefetch();
   if (demoMode) {
-    return undoDemoPage(page);
+    undoDemoPage(page);
+    return demoUpdate(page);
   }
-  return tauriInvoke("undo_page", { page });
-}
-
-async function invokePageUndoDepth(page) {
-  if (demoMode) {
-    return getDemoUndoStack(page).length;
-  }
-  return tauriInvoke("page_undo_depth", { page });
+  return pageCommand("undo_page", { page });
 }
 
 async function invokeSearchPdf(query) {
@@ -380,7 +394,7 @@ function tableIdForCell(cellId) {
 // Nodes without content-stream operators (e.g. text from Form XObjects)
 // are shown but cannot be edited or moved.
 function isReadOnlyNode(node) {
-  return Array.isArray(node?.source_op_indices) && node.source_op_indices.length === 0;
+  return node?.editable === false || node?.source_op_indices?.length === 0;
 }
 
 function nodeCapabilities(node) {
@@ -483,13 +497,92 @@ function setDom(dom) {
   state.nodeById = new Map(getNodes().map((node) => [node.id, node]));
 }
 
-// Fetch the DOM for `page`. Returns false when the response is stale (another
-// DOM request started, or the user moved to another page meanwhile).
+// Keep at most two decoded pages, including the current one. Only the
+// modified page loses its raster. Demo data can be replaced by the test host.
+const pages = new Map();
+
+function rememberPage(page, update) {
+  pages.delete(page);
+  pages.set(page, update);
+  if (pages.size > 2) pages.delete(pages.keys().next().value);
+}
+
+function activatePage(update) {
+  setDom(update.dom);
+  state.undoDepth = update.undo_depth;
+  updateTopBar();
+}
+
+// Include both the previous and new extents. This also handles undo and
+// moves of tables with children. Pad for antialiasing and glyph overhang.
+function changedRegion(previous, dom) {
+  const { width, height } = previous.frame;
+  const geo = pageGeometry(dom);
+  let left = width, top = height, right = 0, bottom = 0;
+  function include(node) {
+    const box = displayBox(node.bbox, geo);
+    const pad = Math.ceil((node.style?.font_size || 4) * width / geo.displayWidth) + 4;
+    left = Math.min(left, Math.floor(box.left * width) - pad);
+    top = Math.min(top, Math.floor(box.top * height) - pad);
+    right = Math.max(right, Math.ceil((box.left + box.width) * width) + pad);
+    bottom = Math.max(bottom, Math.ceil((box.top + box.height) * height) + pad);
+  }
+  if (previous.dom.nodes.length !== dom.nodes.length) return null;
+  for (let i = 0; i < dom.nodes.length; i++) {
+    const before = previous.dom.nodes[i];
+    const after = dom.nodes[i];
+    if (before.id !== after.id) return null;
+    const a = before.bbox, b = after.bbox;
+    if (before.text === after.text && a.x0 === b.x0 && a.y0 === b.y0 &&
+        a.x1 === b.x1 && a.y1 === b.y1) continue;
+    include(before);
+    include(after);
+    // Replacement advances can shift later glyphs along the same line.
+    if (before.text !== after.text) {
+      if (geo.rotation === 90 || geo.rotation === 270) {
+        top = 0;
+        bottom = height;
+      } else {
+        left = 0;
+        right = width;
+      }
+    }
+  }
+  left = Math.max(left, 0);
+  top = Math.max(top, 0);
+  right = Math.min(right, width);
+  bottom = Math.min(bottom, height);
+  if (left >= right || top >= bottom) return [];
+  return [left, top, right - left, bottom - top];
+}
+
+function installMutation(page, update) {
+  cancelPrefetch();
+  const previous = pages.get(page);
+  if (!demoMode && previous?.frame && page === state.page && previous.dpi === computeRenderDpi()) {
+    const region = changedRegion(previous, update.dom);
+    if (region?.length) {
+      update.patch = { region, frame: previous.frame, dpi: previous.dpi };
+    } else if (region) {
+      update.frame = previous.frame;
+      update.dpi = previous.dpi;
+    }
+  }
+  rememberPage(page, update);
+  if (page !== state.page) return;
+  domRequestSeq++;
+  renderRequestSeq++;
+  activatePage(update);
+}
+
 async function reloadDom(page) {
+  cancelPrefetch();
   const token = ++domRequestSeq;
-  const dom = await invokeInspectPage(page);
+  const cached = !demoMode && pages.get(page);
+  const update = cached || await invokeInspectPage(page);
   if (token !== domRequestSeq || page !== state.page) return false;
-  setDom(dom);
+  rememberPage(page, update);
+  activatePage(update);
   return true;
 }
 
@@ -497,6 +590,8 @@ async function loadDocument(path) {
   const endLoading = beginLoading();
   try {
     const info = await invokeOpenPdf(path);
+    cancelPrefetch();
+    pages.clear();
     state.info = info;
     state.sourcePath = path;
     state.totalPages = getTotalPages(info);
@@ -544,7 +639,6 @@ async function loadCurrentPage() {
     el.pageWrap.hidden = false;
     el.emptyState.hidden = true;
     updateTopBar();
-    refreshUndoDepth();
     // The previous bitmap stays visible (stretched) until this one arrives.
     await renderCurrentPage();
     scheduleNextPagePrefetch(page);
@@ -559,8 +653,8 @@ async function loadCurrentPage() {
 
 // Rasterize at exactly the device pixels the page is displayed with, then cap
 // the bitmap size so a huge crop box or a very high zoom cannot exhaust memory.
-function computeRenderDpi() {
-  const geo = pageGeometry(state.dom);
+function computeRenderDpi(dom = state.dom) {
+  const geo = pageGeometry(dom);
   const cssPxPerPt = (BASE_PAGE_WIDTH * state.zoom) / geo.displayWidth;
   const devicePixelRatio = window.devicePixelRatio || 1;
   const pixelCapDpi = 72 * Math.sqrt(MAX_RENDER_PIXELS / (geo.displayWidth * geo.displayHeight));
@@ -572,49 +666,33 @@ function computeRenderDpi() {
   return Math.max(1, Math.floor(dpi));
 }
 
-function toPngBlob(raw) {
-  if (raw instanceof Blob) return raw;
-  if (raw instanceof ArrayBuffer || ArrayBuffer.isView(raw)) {
-    return new Blob([raw], { type: "image/png" });
-  }
-  if (Array.isArray(raw)) {
-    return new Blob([new Uint8Array(raw)], { type: "image/png" });
-  }
-  throw new Error("render_page_png returned an unexpected payload.");
-}
-
-// Render the current page of the edited session. Returns "rendered",
-// "stale" (a newer render superseded this one) or "failed".
 async function renderCurrentPage() {
   if (!state.info || !state.dom) return "failed";
   const token = ++renderRequestSeq;
   const page = state.page;
+  const entry = pages.get(page);
   const dpi = computeRenderDpi();
   try {
-    const blob = toPngBlob(await invokeRenderPagePng(page, dpi));
+    const patch = entry?.patch?.dpi === dpi ? entry.patch : null;
+    let frame = entry?.dpi === dpi ? entry.frame : await fetchFrame(page, dpi, false, patch?.region);
     if (token !== renderRequestSeq || page !== state.page) return "stale";
-    const url = URL.createObjectURL(blob);
-    const loader = new Image();
-    loader.src = url;
-    try {
-      await loader.decode();
-    } catch {
-      URL.revokeObjectURL(url);
-      throw new Error("The rendered page image could not be decoded.");
+    if (frame instanceof ImageData) {
+      patch.frame.getContext("2d").putImageData(frame, patch.region[0], patch.region[1]);
+      frame = patch.frame;
     }
-    if (token !== renderRequestSeq || page !== state.page) {
-      URL.revokeObjectURL(url);
-      return "stale";
+    if (entry) Object.assign(entry, { frame, dpi, patch: null });
+    if (frame !== el.pageImage) {
+      frame.id = "pageImage";
+      frame.className = "page-image";
+      frame.setAttribute("aria-label", "Rendered PDF page " + page);
+      el.pageImage.replaceWith(frame);
+      el.pageImage = frame;
     }
-    const previousUrl = state.pageImageUrl;
-    state.pageImageUrl = url;
-    el.pageImage.src = url;
-    el.pageImage.alt = `Rendered PDF page ${page}`;
-    if (previousUrl) URL.revokeObjectURL(previousUrl);
+    state.renderedPage = page;
     return "rendered";
   } catch (error) {
     if (token !== renderRequestSeq) return "stale";
-    showError(error, `Could not render page ${page}`);
+    showError(error, "Could not render page " + page);
     return "failed";
   }
 }
@@ -646,23 +724,36 @@ async function goToPage(page) {
   await loadCurrentPage();
 }
 
-let prefetchTimer = null;
+let prefetchTimer;
+let prefetchGeneration = 0;
+
+function cancelPrefetch() {
+  clearTimeout(prefetchTimer);
+  prefetchGeneration++;
+}
 
 function scheduleNextPagePrefetch(currentPage) {
-  if (prefetchTimer) {
-    window.clearTimeout(prefetchTimer);
-    prefetchTimer = null;
-  }
-  const nextPage = currentPage + 1;
-  if (!state.info || nextPage > state.totalPages || demoMode) return;
-  const revision = state.domRevision;
-  const dpi = computeRenderDpi();
-  prefetchTimer = window.setTimeout(() => {
-    prefetchTimer = null;
-    if (state.page !== currentPage || state.domRevision !== revision) return;
-    invokeInspectPage(nextPage).catch(() => {});
-    invokeRenderPagePng(nextPage, dpi).catch(() => {});
-  }, 120);
+  if (demoMode || currentPage !== state.page || currentPage >= state.totalPages) return;
+  cancelPrefetch();
+  const page = currentPage + 1;
+  const ticket = prefetchGeneration;
+  prefetchTimer = setTimeout(async () => {
+    try {
+      const update = pages.get(page) ?? await invokeInspectPage(page, true);
+      if (ticket !== prefetchGeneration) return;
+      const dpi = computeRenderDpi(update.dom);
+      if (update.dpi !== dpi) {
+        const frame = await fetchFrame(page, dpi, true);
+        if (ticket !== prefetchGeneration) return;
+        Object.assign(update, { frame, dpi });
+      }
+      rememberPage(page, update);
+    } catch (error) {
+      if (ticket === prefetchGeneration && error !== "prefetch cancelled") {
+        console.warn("Page prefetch failed", error);
+      }
+    }
+  }, 350);
 }
 
 // Rebuild the overlays and the inspector for a new DOM, then re-apply the
@@ -693,7 +784,13 @@ const colors = {
   heading: "#f5a524", paragraph: "#5b8cff", list_item: "#5cc78f",
   image: "#b18cff", table: "#8f9bb3", table_cell: "#8f9bb3", graphic: "#4fc4cf",
 };
+const GRID_SIZE = 16;
+const hitGrid = Array.from({ length: GRID_SIZE ** 2 }, () => []);
 let hitBoxes = [];
+
+function gridCell(value) {
+  return Math.max(0, Math.min(GRID_SIZE - 1, Math.floor(value * GRID_SIZE)));
+}
 let hovered = null;
 let overlayWidth = 1;
 let overlayHeight = 1;
@@ -720,6 +817,17 @@ function buildOverlays() {
     });
   }
   hitBoxes = Array.from(overlayById.values()).sort((a, b) => a.area - b.area);
+  for (const bucket of hitGrid) bucket.length = 0;
+  // Insert in hit priority order so nested cells win in every bucket.
+  for (const box of hitBoxes) {
+    const right = gridCell(box.left + box.width);
+    const bottom = gridCell(box.top + box.height);
+    for (let y = gridCell(box.top); y <= bottom; y++) {
+      for (let x = gridCell(box.left); x <= right; x++) {
+        hitGrid[y * GRID_SIZE + x].push(box);
+      }
+    }
+  }
   paintOverlay();
   syncHoverRing();
   syncSelectRing();
@@ -834,7 +942,7 @@ function syncSelectRing() {
 function hitTest(event) {
   const x = event.offsetX / overlayWidth;
   const y = event.offsetY / overlayHeight;
-  for (const box of hitBoxes) {
+  for (const box of hitGrid[gridCell(y) * GRID_SIZE + gridCell(x)]) {
     const u = x - box.left;
     const v = y - box.top;
     if (u < 0 || v < 0 || u > box.width || v > box.height) continue;
@@ -967,26 +1075,41 @@ function autoSizeEditTextarea() {
   textarea.style.height = Math.max(minH, textarea.scrollHeight) + "px";
 }
 
-// DOM reads for the inline editor, done once before any style writes.
+// Cache the unscrolled origin only on selection, resize and zoom commit.
+let editorLayout;
+let scrollFrame = 0;
+
 function measureEditor() {
-  return {
-    page: canvas.getBoundingClientRect(),
-    view: el.stageScroll.getBoundingClientRect(),
+  const stage = el.stageScroll;
+  const page = canvas.getBoundingClientRect();
+  const view = stage.getBoundingClientRect();
+  editorLayout = {
+    view,
+    left: page.left - view.left,
+    top: page.top - view.top,
+    x: page.left - view.left + stage.scrollLeft,
+    y: page.top - view.top + stage.scrollTop,
   };
+  return editorLayout;
 }
 
-function positionEditor(box = overlayById.get(state.selectedId)) {
-  if (!box) return;
-  writeEditorLayout(box, measureEditor());
+function scheduleEditorScroll() {
+  if (scrollFrame || el.editPanel.hidden) return;
+  scrollFrame = requestAnimationFrame(() => {
+    scrollFrame = 0;
+    if (el.editPanel.hidden) return;
+    editorLayout.left = editorLayout.x - el.stageScroll.scrollLeft;
+    editorLayout.top = editorLayout.y - el.stageScroll.scrollTop;
+    positionToolbar(overlayById.get(state.selectedId), editorLayout);
+  });
 }
 
-// Style writes only. `layout` comes from measureEditor() before the write.
-function writeEditorLayout(box, layout) {
+function positionToolbar(box, layout) {
   if (!box || !layout) return;
-  const { page, view } = layout;
-  const left = page.left - view.left + box.left * page.width;
-  const top = page.top - view.top + box.top * page.height;
-  const bottom = top + box.height * page.height;
+  const { view } = layout;
+  const left = layout.left + box.left * overlayWidth;
+  const top = layout.top + box.top * overlayHeight;
+  const bottom = top + box.height * overlayHeight;
   const above = top > 60 && top > view.height - bottom;
   const style = el.editPanel.style;
   style.visibility = bottom < 0 || top > view.height || zoomGesture ? "hidden" : "";
@@ -994,6 +1117,10 @@ function writeEditorLayout(box, layout) {
   style.left = Math.max(0, Math.min(left, view.width - 385)) + "px";
   style.top = above ? "auto" : Math.max(0, Math.min(view.height - 56, bottom + 6)) + "px";
   style.bottom = above ? Math.max(0, view.height - top + 6) + "px" : "auto";
+}
+
+function writeEditorLayout(box, layout) {
+  positionToolbar(box, layout);
   const size = box.node.style?.font_size ?? box.node.style?.fontSize;
   const geo = pageGeometry(state.dom);
   const scale = overlayWidth / geo.displayWidth;
@@ -1018,7 +1145,11 @@ function writeEditorLayout(box, layout) {
 }
 
 function repositionEditor() {
-  if (!el.editPanel.hidden) positionEditor();
+  const box = overlayById.get(state.selectedId);
+  if (box && !el.editPanel.hidden) {
+    writeEditorLayout(box, measureEditor());
+    autoSizeEditTextarea();
+  }
 }
 
 function clearSelection() {
@@ -1156,10 +1287,9 @@ async function moveNode(drag) {
     const warnings = Array.isArray(report?.warnings) ? report.warnings : [];
 
     clearSearch();
-    if (await reloadDom(page)) {
+    if (page === state.page) {
       renderDomViews();
     }
-    refreshUndoDepth();
     const renderResult = page === state.page ? await renderCurrentPage() : "stale";
 
     const moved = `Moved ${nodeId} by ${formatNumber(dxPdf)}, ${formatNumber(dyPdf)} pt`;
@@ -1229,11 +1359,10 @@ async function runEdit(dryRun) {
 
     // Search hits may no longer match the edited text, so clear them.
     clearSearch();
-    if (await reloadDom(page)) {
+    if (page === state.page) {
       if (state.selectedId === nodeId) clearSelection();
       renderDomViews();
     }
-    refreshUndoDepth();
     const renderResult = page === state.page ? await renderCurrentPage() : "stale";
     setStatus(
       renderResult === "failed"
@@ -1286,27 +1415,6 @@ function showDryRunReport(report) {
 // Undo
 // ---------------------------------------------------------------------------
 
-async function refreshUndoDepth() {
-  if (!state.info) {
-    state.undoDepth = 0;
-    updateTopBar();
-    return;
-  }
-  const page = state.page;
-  const token = ++undoDepthSeq;
-  let depth = null;
-  try {
-    const raw = Number(await invokePageUndoDepth(page));
-    depth = Number.isFinite(raw) ? raw : null;
-  } catch {
-    // Unknown depth: keep Undo enabled; undo_page reports an empty stack itself.
-    depth = null;
-  }
-  if (token !== undoDepthSeq || page !== state.page) return;
-  state.undoDepth = depth;
-  updateTopBar();
-}
-
 async function undoCurrentPage() {
   if (!state.info) {
     setStatus("Open a PDF before undoing.", "error");
@@ -1323,16 +1431,19 @@ async function undoCurrentPage() {
   state.undoInFlight = true;
   updateTopBar();
   try {
-    const dom = await invokeUndoPage(page);
+    const originalInfo = state.info;
+    const update = await invokeUndoPage(page);
+    if (originalInfo !== state.info) return;
     const current = token === domRequestSeq && page === state.page;
     if (current) {
-      setDom(dom);
+      installMutation(page, update);
       clearSearch();
       clearSelection();
       updatePageSize();
       renderDomViews();
+    } else {
+      pages.delete(page);
     }
-    refreshUndoDepth();
     const renderResult = current ? await renderCurrentPage() : "stale";
     setStatus(
       renderResult === "failed"
@@ -1346,7 +1457,7 @@ async function undoCurrentPage() {
     if (/undo|empty|nothing/i.test(message)) {
       setStatus("Nothing to undo on this page.", "info");
       showToast("Nothing to undo on this page.", "info");
-      refreshUndoDepth();
+      state.undoDepth = 0;
     } else {
       showError(error, "Undo failed");
     }
@@ -1801,6 +1912,7 @@ function stageCenter() {
 
 // Zoom to `nextZoom`, keeping the client point `anchor` fixed on screen.
 function requestZoom(nextZoom, anchor) {
+  cancelPrefetch();
   const target = clampZoom(nextZoom);
 
   if (!state.dom || el.pageWrap.hidden) {
@@ -2559,7 +2671,7 @@ function applyDemoEdits(page, ops, dryRun) {
   return { applied: ops.length, dry_run: dryRun, warnings };
 }
 
-function renderDemoPagePng(page, dpi) {
+function renderDemoPage(page, dpi) {
   const dom = getDemoDom(page);
   const geo = pageGeometry(dom);
   const scale = Math.max(0.5, Number(dpi) / 72 || 2);
@@ -2628,17 +2740,7 @@ function renderDemoPagePng(page, dpi) {
   ctx.textBaseline = "bottom";
   ctx.fillText(`Page ${page} (demo render, ${Math.round(Number(dpi) || 144)} dpi)`, (geo.width - 230) * scale, height - 12 * scale);
 
-  // Encode synchronously: toBlob's callback is dispatched on a background task
-  // that can be starved in a headless/idle web view, which would leave the demo
-  // render pending forever. A data URL always completes on this task.
-  const pngUrl = canvas.toDataURL("image/png");
-  const base64 = pngUrl.slice(pngUrl.indexOf(",") + 1);
-  const binary = atob(base64);
-  const bytes = new Uint8Array(binary.length);
-  for (let index = 0; index < binary.length; index++) {
-    bytes[index] = binary.charCodeAt(index);
-  }
-  return new Blob([bytes], { type: "image/png" });
+  return canvas;
 }
 
 function drawDemoBarChart(ctx, x, y, width, height, scale) {
@@ -2728,7 +2830,7 @@ function wireEvents() {
   el.stageScroll.addEventListener("wheel", onStageWheel, { passive: false });
 
   el.treeView.addEventListener("scroll", renderTreeWindow);
-  el.stageScroll.addEventListener("scroll", repositionEditor);
+  el.stageScroll.addEventListener("scroll", scheduleEditorScroll, { passive: true });
   new ResizeObserver(repositionEditor).observe(el.stageScroll);
   window.addEventListener("resize", () => {
     if (state.dom) paintOverlay();

@@ -8,6 +8,8 @@ use thiserror::Error;
 
 #[derive(Debug, Error)]
 pub enum CosError {
+    #[error("incremental preview requires original PDF bytes")]
+    MissingBase,
     #[error("failed to load PDF: {0}")]
     Load(#[from] lopdf::Error),
     #[error("I/O error: {0}")]
@@ -243,6 +245,28 @@ impl CosDocument {
         Ok(bytes)
     }
 
+    /// Build a transient single-page preview. Point the page at a fresh
+    /// stream because the original Contents may be shared or an array.
+    pub fn preview_bytes(&self, page: u32, content: Vec<u8>) -> Result<Vec<u8>, CosError> {
+        let original = self.original_bytes.as_ref().ok_or(CosError::MissingBase)?;
+        let page_id = self.page_id(page)?;
+        let mut dictionary = self.doc.get_dictionary(page_id)?.clone();
+
+        // lopdf needs only previous trailer/xref metadata to append objects.
+        let mut previous = Document::new_from_prev(&self.doc);
+        previous.xref_start = self.doc.xref_start;
+        let mut update = IncrementalDocument::create_from(original.as_ref().clone(), previous);
+        let delta = &mut update.new_document;
+        delta.version = self.doc.version.clone();
+        strip_xref_keys(&mut delta.trailer);
+        let stream = delta.add_object(lopdf::Stream::new(lopdf::Dictionary::new(), content));
+        dictionary.set("Contents", stream);
+        delta.set_object(page_id, dictionary);
+        let mut bytes = Vec::with_capacity(original.len());
+        update.save_to(&mut bytes)?;
+        Ok(bytes)
+    }
+
     /// Appends an incremental update section: every object that is new or
     /// differs from the parse of `original` is written after the original
     /// bytes, followed by a new xref section and a trailer whose `/Prev`
@@ -268,22 +292,24 @@ impl CosDocument {
                 new_doc.trailer.set(key, value.clone());
             }
         }
-        // A cross-reference-stream trailer carries stream keys from the
-        // original xref stream; lopdf regenerates the ones it needs.
-        for key in [
-            b"Type".as_slice(),
-            b"W",
-            b"Index",
-            b"Length",
-            b"Filter",
-            b"DecodeParms",
-            b"XRefStm",
-        ] {
-            new_doc.trailer.remove(key);
-        }
-
+        strip_xref_keys(&mut new_doc.trailer);
         update.save_to(target)?;
         Ok(())
+    }
+}
+
+// lopdf regenerates these stream keys for the new cross-reference section.
+fn strip_xref_keys(trailer: &mut lopdf::Dictionary) {
+    for key in [
+        b"Type".as_slice(),
+        b"W",
+        b"Index",
+        b"Length",
+        b"Filter",
+        b"DecodeParms",
+        b"XRefStm",
+    ] {
+        trailer.remove(key);
     }
 }
 

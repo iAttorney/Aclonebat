@@ -131,6 +131,15 @@ pub fn extract_page_with_fonts(
     page_number: u32,
     cache: &mut FontCache,
 ) -> Result<PdePageContent, PdeError> {
+    Ok(extract_page_program(doc, page_number, cache)?.0)
+}
+
+/// Retain the decoded stream when the caller intends to edit this page.
+pub fn extract_page_program(
+    doc: &CosDocument,
+    page_number: u32,
+    cache: &mut FontCache,
+) -> Result<(PdePageContent, DecodedPage), PdeError> {
     let page_id = doc.page_id(page_number)?;
     let media_box = rect_from(doc.page_media_box(page_number)?);
     let crop_box = rect_from(doc.page_crop_box(page_number)?);
@@ -144,13 +153,25 @@ pub fn extract_page_with_fonts(
     interpreter.run_page(&content.operations, resources);
     let elements = interpreter.finish();
 
-    Ok(PdePageContent {
+    let page = PdePageContent {
         page_number,
         media_box,
         crop_box,
         rotation,
         elements,
-    })
+    };
+    Ok((page, DecodedPage { page_id, content }))
+}
+
+pub struct DecodedPage {
+    page_id: ObjectId,
+    content: Content,
+}
+
+impl DecodedPage {
+    pub fn prepare(self, doc: &CosDocument, cache: &mut FontCache) -> move_ops::PreparedPage {
+        move_ops::PreparedPage::new(doc, self.page_id, self.content.operations, cache)
+    }
 }
 
 fn rect_from(b: [f32; 4]) -> Rect {

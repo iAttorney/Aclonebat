@@ -14,12 +14,21 @@ pub const MIN_DPI: f32 = 18.0;
 pub const MAX_DPI: f32 = 1200.0;
 /// Upper bound on the number of pixels of one full-page raster (~40 MP).
 pub const MAX_OUTPUT_PIXELS: f32 = 40_000_000.0;
+const MAX_INTERACTIVE_PIXELS: f32 = 8_000_000.0;
 /// Number of rendered PNGs kept by [`RenderCache`].
 pub const RENDER_CACHE_CAPACITY: usize = 12;
 
 #[derive(Debug, Error)]
 pub enum RenderError {
-    #[error("PDFium local library not found (set ACLONEBAT_PDFIUM_LIB or place pdfium.dll next to the binary): {0}")]
+    #[error("prefetch cancelled")]
+    Cancelled,
+    #[error("invalid display region")]
+    InvalidRegion,
+    #[error("no preview document loaded")]
+    NoDocument,
+    #[error(
+        "PDFium local library not found (set ACLONEBAT_PDFIUM_LIB or place pdfium.dll next to the binary): {0}"
+    )]
     LibraryUnavailable(String),
     #[error("PDFium error: {0}")]
     Pdfium(#[from] PdfiumError),
@@ -166,8 +175,14 @@ fn bind_pdfium() -> Result<Box<dyn PdfiumLibraryBindings>, RenderError> {
         exe_dir
             .as_deref()
             .map(|dir| Pdfium::bind_to_library(Pdfium::pdfium_platform_library_name_at_path(dir)))
-            .unwrap_or_else(|| Err(PdfiumError::PdfiumLibraryInternalError(PdfiumInternalError::Unknown)))
-            .or_else(|_| Pdfium::bind_to_library(Pdfium::pdfium_platform_library_name_at_path("./")))
+            .unwrap_or_else(|| {
+                Err(PdfiumError::PdfiumLibraryInternalError(
+                    PdfiumInternalError::Unknown,
+                ))
+            })
+            .or_else(|_| {
+                Pdfium::bind_to_library(Pdfium::pdfium_platform_library_name_at_path("./"))
+            })
             .or_else(|_| Pdfium::bind_to_system_library())
     };
     bindings.map_err(|e| RenderError::LibraryUnavailable(e.to_string()))
@@ -209,6 +224,91 @@ impl PdfRenderer {
         crop_pdf_rect: Option<Rect>,
     ) -> Result<Vec<u8>, RenderError> {
         let doc = self.document(revision, source)?;
+        let image = Self::raster(doc, page_number, dpi, crop_pdf_rect)?;
+        encode_png_fast(&image)
+    }
+
+    pub fn from_bytes(bytes: Vec<u8>) -> Result<Self, RenderError> {
+        let pdfium = shared_pdfium()?;
+        let doc = pdfium.load_pdf_from_byte_vec(bytes, None)?;
+        Ok(Self {
+            pdfium,
+            loaded: Some((0, doc)),
+        })
+    }
+
+    /// Desktop frame: packed RGBA8 followed by the width as a little-endian
+    /// u32. A trailer lets the webview borrow the pixels without a copy.
+    pub fn render_frame(
+        &self,
+        page_number: u32,
+        dpi: f32,
+        region: Option<[u32; 4]>,
+        cancelled: Option<&dyn Fn() -> bool>,
+    ) -> Result<Vec<u8>, RenderError> {
+        let (_, doc) = self.loaded.as_ref().ok_or(RenderError::NoDocument)?;
+        let idx = page_number
+            .checked_sub(1)
+            .and_then(|i| PdfPageIndex::try_from(i).ok())
+            .ok_or(RenderError::PageOutOfRange(page_number))?;
+        let page = doc
+            .pages()
+            .get(idx)
+            .map_err(|_| RenderError::PageOutOfRange(page_number))?;
+        let (pw, ph) = (page.width().value, page.height().value);
+        if !(pw.is_finite() && ph.is_finite() && pw > 0.0 && ph > 0.0) {
+            return Err(RenderError::InvalidRegion);
+        }
+        let scale = (normalize_dpi(dpi) / 72.0).min((MAX_INTERACTIVE_PIXELS / (pw * ph)).sqrt());
+        let width = (pw * scale).floor().max(1.0) as u32;
+        let height = (ph * scale).floor().max(1.0) as u32;
+        if width as u64 * height as u64 > MAX_INTERACTIVE_PIXELS as u64 {
+            return Err(RenderError::InvalidRegion);
+        }
+        // Form data requires the normal full-page rendering path.
+        let forms = doc.form().is_some();
+        let full = [0, 0, width, height];
+        let [x, y, w, h] = if forms { full } else { region.unwrap_or(full) };
+        if x >= width || y >= height || w == 0 || h == 0 || w > width - x || h > height - y {
+            return Err(RenderError::InvalidRegion);
+        }
+
+        // PDFium calls are synchronous. Bound speculative work between
+        // cancellation checks to roughly half a megapixel.
+        let rows = if cancelled.is_some() && !forms {
+            (512_000 / w).clamp(1, h)
+        } else {
+            h
+        };
+        let mut bytes = Vec::with_capacity((w * h * 4) as usize + 4);
+        for offset in (0..h).step_by(rows as usize) {
+            if cancelled.is_some_and(|check| check()) {
+                return Err(RenderError::Cancelled);
+            }
+            let band = rows.min(h - offset);
+            let mut config = PdfRenderConfig::new()
+                .set_reverse_byte_order(true)
+                .set_fixed_size(w as i32, band as i32);
+            if !forms {
+                // The offset is in rendered pixels, after CropBox and rotation.
+                config = config.transform(
+                    width as f32 / pw, 0.0, 0.0, height as f32 / ph,
+                    -(x as f32), -((y + offset) as f32),
+                )?;
+            }
+            let bitmap = page.render_with_config(&config)?;
+            bytes.extend_from_slice(&bitmap.as_rgba_bytes());
+        }
+        bytes.extend_from_slice(&w.to_le_bytes());
+        Ok(bytes)
+    }
+
+    fn raster(
+        doc: &PdfDocument<'_>,
+        page_number: u32,
+        dpi: f32,
+        crop_pdf_rect: Option<Rect>,
+    ) -> Result<image::RgbaImage, RenderError> {
         let idx = page_number
             .checked_sub(1)
             .and_then(|i| PdfPageIndex::try_from(i).ok())
@@ -241,7 +341,7 @@ impl PdfRenderer {
             img = img.crop_imm(x, y, w, h);
         }
 
-        encode_png_fast(&img.into_rgba8())
+        Ok(img.into_rgba8())
     }
 
     fn document(&mut self, revision: u64, source: &RenderSource) -> Result<&PdfDocument<'static>, RenderError> {
@@ -250,9 +350,9 @@ impl PdfRenderer {
             // Drop the stale document before loading its replacement.
             _ => match source {
                 RenderSource::File(path) => self.pdfium.load_pdf_from_file(path.as_path(), None)?,
-                RenderSource::Bytes(bytes) => {
-                    self.pdfium.load_pdf_from_byte_vec(bytes.as_ref().clone(), None)?
-                }
+                RenderSource::Bytes(bytes) => self
+                    .pdfium
+                    .load_pdf_from_byte_vec(bytes.as_ref().clone(), None)?,
             },
         };
         Ok(&self.loaded.insert((revision, doc)).1)

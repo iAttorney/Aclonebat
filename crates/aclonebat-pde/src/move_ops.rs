@@ -322,125 +322,209 @@ pub(crate) fn apply_edits(
     page_number: u32,
     edits: &PageOpEdits,
 ) -> Result<EditOutcome, PdeError> {
-    let page_id = doc.page_id(page_number)?;
-    let raw_content = doc.inner().get_page_content(page_id)?;
-    let operations = Content::decode(&raw_content)?.operations;
+    let prepared = PreparedPage::load(doc, page_number)?;
+    let (outcome, content) = prepared.rewrite(edits)?;
+    if let Some(encoded) = content {
+        let page_id = doc.page_id(page_number)?;
+        doc.inner_mut().change_page_content(page_id, encoded)?;
+    }
+    Ok(outcome)
+}
 
-    // Collect the state in front of every operator of the original stream.
-    let states = {
-        let resources = page_resources(doc.inner(), page_id);
-        let mut cache = crate::FontCache::default();
-        let mut fonts = FontResolver::new(doc.inner(), &mut cache);
-        let mut state = PageState::new();
-        let mut stack: Vec<PageState> = Vec::new();
-        let mut states = Vec::with_capacity(operations.len());
-        for (index, op) in operations.iter().enumerate() {
-            states.push(state.snapshot());
-            match op.operator.as_str() {
-                "q" => stack.push(state.clone()),
-                "Q" => {
-                    if let Some(saved) = stack.pop() {
-                        state.restore(saved);
+/// Original operations and their graphics state, shared by previews of
+/// successive edits. Every edit still addresses the pristine stream.
+pub struct PreparedPage {
+    operations: Vec<Operation>,
+    states: Vec<OpState>,
+}
+
+impl PreparedPage {
+    pub fn load(doc: &CosDocument, page_number: u32) -> Result<Self, PdeError> {
+        let page_id = doc.page_id(page_number)?;
+        let raw_content = doc.inner().get_page_content(page_id)?;
+        let operations = Content::decode(&raw_content)?.operations;
+        Ok(Self::new(
+            doc,
+            page_id,
+            operations,
+            &mut crate::FontCache::default(),
+        ))
+    }
+
+    pub(crate) fn new(
+        doc: &CosDocument,
+        page_id: lopdf::ObjectId,
+        operations: Vec<Operation>,
+        cache: &mut crate::FontCache,
+    ) -> Self {
+        // Collect the state in front of every operator of the original stream.
+        let states = {
+            let resources = page_resources(doc.inner(), page_id);
+            let mut fonts = FontResolver::new(doc.inner(), cache);
+            let mut state = PageState::new();
+            let mut stack: Vec<PageState> = Vec::new();
+            let mut states = Vec::with_capacity(operations.len());
+            for (index, op) in operations.iter().enumerate() {
+                states.push(state.snapshot());
+                match op.operator.as_str() {
+                    "q" => stack.push(state.clone()),
+                    "Q" => {
+                        if let Some(saved) = stack.pop() {
+                            state.restore(saved);
+                        }
                     }
+                    _ => state.apply(index, op, resources, &mut fonts),
                 }
-                _ => state.apply(index, op, resources, &mut fonts),
             }
+            states
+        };
+
+        Self { operations, states }
+    }
+
+    /// Use the same per-operator text distribution as write-back. A mixed
+    /// font block can contain a character unavailable in its target run.
+    pub fn validate_replacements(&self, edits: &PageOpEdits) -> Result<(), PdeError> {
+        let replacements =
+            resolve_replacements(&self.operations, &self.states, edits, &mut Vec::new());
+        for (index, text) in replacements {
+            encode_text(&self.states[index].font(), &text)?;
         }
-        states
-    };
+        Ok(())
+    }
 
-    let mut diagnostics = Vec::new();
-    let mut replacement_text = resolve_replacements(&operations, &states, edits, &mut diagnostics);
-    let deletions = resolve_deletions(&operations, &states, edits, &mut diagnostics);
-    let moves = resolve_moves(&operations, &states, edits, &mut diagnostics);
+    pub fn preview_content(&self, edits: &PageOpEdits) -> Result<Option<Vec<u8>>, PdeError> {
+        Ok(self.rewrite(edits)?.1)
+    }
 
-    let mut output: Vec<Operation> = Vec::with_capacity(operations.len() + moves.len() * 3);
-    let mut replaced = 0usize;
-    let mut moved = 0usize;
+    fn rewrite(&self, edits: &PageOpEdits) -> Result<(EditOutcome, Option<Vec<u8>>), PdeError> {
+        let Self { operations, states } = self;
+        let mut diagnostics = Vec::new();
+        let mut replacement_text =
+            resolve_replacements(operations, states, edits, &mut diagnostics);
+        let deletions = resolve_deletions(operations, states, edits, &mut diagnostics);
+        let moves = resolve_moves(operations, states, edits, &mut diagnostics);
 
-    for (index, mut op) in operations.into_iter().enumerate() {
-        if deletions.skip.contains(&index) {
-            continue;
-        }
-        let state = &states[index];
-        let delta = moves.get(&index).copied();
-        if is_text_show(&op.operator) {
-            // A deletion wins: the replacement is reported as ignored below.
-            let emitted = if deletions.text.contains(&index) {
-                with_text(&op, Vec::new(), false)
-            } else if let Some(text) = replacement_text.remove(&index) {
-                let font = state.font();
-                let encoded = encode_text(&font, &text)?;
-                replaced += 1;
-                with_text(&op, encoded, font.is_two_byte())
-            } else {
-                op
-            };
+        let mut encoded = Vec::new();
+        let mut unchanged = 0;
+        let mut output = Vec::new();
+        let mut replaced = 0usize;
+        let mut moved = 0usize;
+
+        for (index, original) in operations.iter().enumerate() {
+            if !moves.contains_key(&index)
+                && !replacement_text.contains_key(&index)
+                && !deletions.skip.contains(&index)
+                && !deletions.text.contains(&index)
+            {
+                continue;
+            }
+            // Encode untouched slices directly, without cloning every operand.
+            append_operations(&mut encoded, &output)?;
+            output.clear();
+            append_operations(&mut encoded, &operations[unchanged..index])?;
+            unchanged = index + 1;
+            let mut op = original.clone();
+            if deletions.skip.contains(&index) {
+                continue;
+            }
+            let state = &states[index];
+            let delta = moves.get(&index).copied();
+            if is_text_show(&op.operator) {
+                // A deletion wins: the replacement is reported as ignored below.
+                let emitted = if deletions.text.contains(&index) {
+                    with_text(&op, Vec::new(), false)
+                } else if let Some(text) = replacement_text.remove(&index) {
+                    let font = state.font();
+                    let encoded = encode_text(&font, &text)?;
+                    replaced += 1;
+                    with_text(&op, encoded, font.is_two_byte())
+                } else {
+                    op
+                };
+                match delta {
+                    Some((dx, dy)) => {
+                        let (tx, ty) =
+                            to_local_delta(mul_matrix(state.text_matrix, state.ctm), dx, dy);
+                        let advance = shown_advance(&emitted, state);
+                        output.push(td_op(tx, ty));
+                        output.push(emitted);
+                        append_restore(
+                            &mut output,
+                            advance,
+                            tx,
+                            ty,
+                            state.font_size,
+                            state.h_scale,
+                        );
+                        moved += 1;
+                    }
+                    None => output.push(emitted),
+                }
+                continue;
+            }
             match delta {
-                Some((dx, dy)) => {
-                    let (tx, ty) =
-                        to_local_delta(mul_matrix(state.text_matrix, state.ctm), dx, dy);
-                    let advance = shown_advance(&emitted, state);
-                    output.push(td_op(tx, ty));
-                    output.push(emitted);
-                    append_restore(&mut output, advance, tx, ty, state.font_size, state.h_scale);
+                Some((dx, dy)) if op.operator == "Do" => {
+                    let (tx, ty) = to_local_delta(state.ctm, dx, dy);
+                    output.push(Operation::new("q", vec![]));
+                    output.push(cm_op(tx, ty));
+                    output.push(op);
+                    output.push(Operation::new("Q", vec![]));
                     moved += 1;
                 }
-                None => output.push(emitted),
-            }
-            continue;
-        }
-        match delta {
-            Some((dx, dy)) if op.operator == "Do" => {
-                let (tx, ty) = to_local_delta(state.ctm, dx, dy);
-                output.push(Operation::new("q", vec![]));
-                output.push(cm_op(tx, ty));
-                output.push(op);
-                output.push(Operation::new("Q", vec![]));
-                moved += 1;
-            }
-            Some((dx, dy)) => {
-                // Translate construction points in their own CTM. Rectangle
-                // width and height are lengths, so only move its origin.
-                let (tx, ty) = to_local_delta(state.ctm, dx, dy);
-                let count = if op.operator == "re" {
-                    2
-                } else {
-                    op.operands.len()
-                };
-                let offsets = [tx, ty].into_iter().cycle();
-                for (operand, delta) in op.operands.iter_mut().take(count).zip(offsets) {
-                    *operand = Object::Real(operand.as_float()? + delta);
+                Some((dx, dy)) => {
+                    // Translate construction points in their own CTM. Rectangle
+                    // width and height are lengths, so only move its origin.
+                    let (tx, ty) = to_local_delta(state.ctm, dx, dy);
+                    let count = if op.operator == "re" {
+                        2
+                    } else {
+                        op.operands.len()
+                    };
+                    let offsets = [tx, ty].into_iter().cycle();
+                    for (operand, delta) in op.operands.iter_mut().take(count).zip(offsets) {
+                        *operand = Object::Real(operand.as_float()? + delta);
+                    }
+                    output.push(op);
+                    moved += 1;
                 }
-                output.push(op);
-                moved += 1;
+                None => output.push(op),
             }
-            None => output.push(op),
         }
-    }
 
-    // Anything left over targeted an operator that was deleted.
-    for index in replacement_text.keys() {
-        diagnostics.push(format!(
-            "replacement ignored: operator {index} was deleted and cannot be replaced"
-        ));
-    }
+        // Anything left over targeted an operator that was deleted.
+        for index in replacement_text.keys() {
+            diagnostics.push(format!(
+                "replacement ignored: operator {index} was deleted and cannot be replaced"
+            ));
+        }
 
-    let changed = replaced > 0 || moved > 0 || deletions.applied > 0;
-    if !changed {
-        return Ok(EditOutcome {
-            replaced: 0,
-            moved: 0,
-            diagnostics,
-        });
+        let content = if replaced > 0 || moved > 0 || deletions.applied > 0 {
+            append_operations(&mut encoded, &output)?;
+            append_operations(&mut encoded, &operations[unchanged..])?;
+            Some(encoded)
+        } else {
+            None
+        };
+        Ok((
+            EditOutcome {
+                replaced,
+                moved,
+                diagnostics,
+            },
+            content,
+        ))
     }
-    let encoded = Content { operations: output }.encode()?;
-    doc.inner_mut().change_page_content(page_id, encoded)?;
-    Ok(EditOutcome {
-        replaced,
-        moved,
-        diagnostics,
-    })
+}
+
+fn append_operations(bytes: &mut Vec<u8>, operations: &[Operation]) -> Result<(), PdeError> {
+    if !operations.is_empty() {
+        if !bytes.is_empty() {
+            bytes.push(b'\n');
+        }
+        bytes.extend(Content { operations }.encode()?);
+    }
+    Ok(())
 }
 
 /// Deletion targets: whole operator indices to skip, text-showing operators
@@ -716,9 +800,8 @@ fn word_boundaries(chars: &[char]) -> Vec<usize> {
     }
     let mut boundaries: Vec<usize> = std::iter::once(0)
         .chain(
-            (1..chars.len()).filter(|&index| {
-                chars[index - 1].is_whitespace() && !chars[index].is_whitespace()
-            }),
+            (1..chars.len())
+                .filter(|&index| chars[index - 1].is_whitespace() && !chars[index].is_whitespace()),
         )
         .chain(std::iter::once(chars.len()))
         .collect();

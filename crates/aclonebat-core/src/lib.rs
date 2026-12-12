@@ -1,6 +1,7 @@
-use std::collections::HashMap;
+use aclonebat_pde::move_ops::PreparedPage;
+use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 
 use aclonebat_cos::{CosDocument, CosError, DocumentInfo, SaveMode};
 use aclonebat_dissect::{PageDom, dissect_page};
@@ -18,7 +19,7 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 pub use aclonebat_cos::{DocumentInfo as PdfDocumentInfo, SaveMode as PdfSaveMode};
-pub use aclonebat_dissect::{DomNode, NodeKind, PageDom as DissectedPageDom};
+pub use aclonebat_dissect::{DomNode, NodeKind, PageDom as DissectedPageDom, TextStyle};
 pub use aclonebat_edit::{
     EditOp as SemanticEditOp, EditReport as SemanticEditReport, OverflowPolicy,
     RedactionReport as PdfRedactionReport,
@@ -71,6 +72,99 @@ struct EditedSnapshot {
     bytes: Arc<Vec<u8>>,
 }
 
+pub struct PageInspection {
+    base: Arc<CosDocument>,
+    page: u32,
+}
+
+pub struct InspectedPage {
+    base: Arc<CosDocument>,
+    dom: PageDom,
+    prepared: Arc<PreparedPage>,
+}
+
+impl PageInspection {
+    pub fn run(self) -> Result<InspectedPage, CoreError> {
+        let mut cache = aclonebat_pde::FontCache::default();
+        let (pde, decoded) =
+            aclonebat_pde::extract_page_program(&self.base, self.page, &mut cache)?;
+        let prepared = Arc::new(decoded.prepare(&self.base, &mut cache));
+        Ok(InspectedPage {
+            base: self.base,
+            dom: dissect_page(&pde),
+            prepared,
+        })
+    }
+}
+
+/// Immutable input for a render outside the document session lock.
+pub struct PagePreview {
+    page: u32,
+    base: Arc<CosDocument>,
+    edits: Option<PageOpEdits>,
+    prepared: Option<Arc<PreparedPage>>,
+    full: Option<Arc<Vec<u8>>>,
+}
+
+impl PagePreview {
+    fn bytes(&self) -> Result<Vec<u8>, CoreError> {
+        if let Some(bytes) = &self.full {
+            return Ok(bytes.as_ref().clone());
+        }
+        if let Some(edits) = &self.edits
+            && !(edits.moves.is_empty()
+                && edits.deletions.is_empty()
+                && edits.replacements.is_empty())
+        {
+            let content = match &self.prepared {
+                Some(prepared) => prepared.preview_content(edits)?,
+                None => PreparedPage::load(&self.base, self.page)?.preview_content(edits)?,
+            };
+            if let Some(content) = content {
+                return Ok(self.base.preview_bytes(self.page, content)?);
+            }
+        }
+        Ok(self
+            .base
+            .original_bytes()
+            .ok_or(CosError::MissingBase)?
+            .as_ref()
+            .clone())
+    }
+
+}
+
+/// One owner per desktop process. Serialize PDFium load, render and drop
+/// together, independently of inspection, edits and undo.
+#[derive(Default)]
+pub struct PreviewRenderer {
+    loaded: Option<(Weak<PagePreview>, PdfRenderer)>,
+}
+
+impl PreviewRenderer {
+    pub fn render(
+        &mut self,
+        preview: &Arc<PagePreview>,
+        dpi: f32,
+        region: Option<[u32; 4]>,
+        cancelled: Option<&dyn Fn() -> bool>,
+    ) -> Result<Vec<u8>, CoreError> {
+        let key = Arc::downgrade(preview);
+        if let Some((loaded, renderer)) = &self.loaded
+            && loaded.ptr_eq(&key)
+        {
+            return Ok(renderer.render_frame(preview.page, dpi, region, cancelled)?);
+        }
+        let renderer = PdfRenderer::from_bytes(preview.bytes()?)?;
+        let bytes = renderer.render_frame(preview.page, dpi, region, cancelled)?;
+        // Speculation should not displace the active page's document.
+        if cancelled.is_none() {
+            self.loaded = Some((key, renderer));
+        }
+        Ok(bytes)
+    }
+}
+
 /// Unified local session for a single open PDF document.
 /// Shared identically by the Tauri v2 GUI, CLI, and local stdio MCP server.
 ///
@@ -80,7 +174,9 @@ struct EditedSnapshot {
 /// redacted page is re-baselined.
 pub struct DocumentSession {
     source_path: PathBuf,
-    cos: CosDocument,
+    cos: Arc<CosDocument>,
+    previews: VecDeque<Arc<PagePreview>>,
+    prepared: VecDeque<(u32, Arc<PreparedPage>)>,
     fonts: aclonebat_pde::FontCache,
     original_doms: HashMap<u32, PageDom>,
     dom_cache: HashMap<u32, PageDom>,
@@ -109,7 +205,9 @@ impl DocumentSession {
     fn with_base(source_path: PathBuf, cos: CosDocument) -> Self {
         Self {
             source_path,
-            cos,
+            cos: Arc::new(cos),
+            previews: VecDeque::new(),
+            prepared: VecDeque::new(),
             fonts: aclonebat_pde::FontCache::default(),
             original_doms: HashMap::new(),
             dom_cache: HashMap::new(),
@@ -145,6 +243,58 @@ impl DocumentSession {
         Ok(&self.dom_cache[&page_number])
     }
 
+    /// Background dissection reads an immutable snapshot without borrowing
+    /// the session. Only a still-current result may populate the cache.
+    pub fn pending_inspection(&self, page: u32) -> Option<PageInspection> {
+        (!self.dom_cache.contains_key(&page)).then(|| PageInspection {
+            base: Arc::clone(&self.cos),
+            page,
+        })
+    }
+
+    pub fn accept_inspection(&mut self, result: InspectedPage) {
+        if Arc::ptr_eq(&self.cos, &result.base) {
+            let page = result.dom.page_number;
+            self.dom_cache.entry(page).or_insert(result.dom);
+            self.prepared.retain(|(number, _)| *number != page);
+            self.prepared.push_front((page, result.prepared));
+            self.prepared.truncate(2);
+        }
+    }
+
+    /// Snapshot only the requested page's diff. Reuse the snapshot and
+    /// loaded PDFium document for subsequent zoom levels.
+    pub fn page_preview(&mut self, page: u32) -> Result<Arc<PagePreview>, CoreError> {
+        if let Some(preview) = self.previews.iter().find(|item| item.page == page) {
+            return Ok(preview.clone());
+        }
+        let edits = self
+            .original_doms
+            .get(&page)
+            .zip(self.dom_cache.get(&page))
+            .map(|(original, current)| build_page_op_edits(original, current));
+        // Redacted bytes must never be paired with the pristine file.
+        let full = if self.redacted || self.cos.inner().is_encrypted() {
+            Some(self.edited_bytes()?)
+        } else {
+            None
+        };
+        let preview = Arc::new(PagePreview {
+            page,
+            base: Arc::clone(&self.cos),
+            prepared: self
+                .prepared
+                .iter()
+                .find(|(number, _)| *number == page)
+                .map(|(_, prepared)| Arc::clone(prepared)),
+            edits,
+            full,
+        });
+        self.previews.push_front(preview.clone());
+        self.previews.truncate(2);
+        Ok(preview)
+    }
+
     pub fn search(&mut self, query: &str) -> Result<Vec<SearchHit>, CoreError> {
         let needle = query.to_lowercase();
         let total = self.cos.page_count();
@@ -168,6 +318,34 @@ impl DocumentSession {
         Ok(hits)
     }
 
+    /// Reject unsupported glyphs before advancing the revision or undo
+    /// stack. A failed preview must not strand the session in an unsavable state.
+    fn validate_text(&self, page: u32, ops: &[EditOp]) -> Result<(), CoreError> {
+        let mut edits = PageOpEdits::default();
+        let original = self
+            .original_doms
+            .get(&page)
+            .unwrap_or(&self.dom_cache[&page]);
+        for op in ops {
+            if let EditOp::ReplaceText { node_id, text, .. } = op
+                && let Some(node) = original.nodes.iter().find(|n| n.id == *node_id)
+                && node.text.as_ref() != Some(text)
+            {
+                edits
+                    .replacements
+                    .push((node.source_op_indices.clone(), text.clone()));
+            }
+        }
+        if !edits.replacements.is_empty() {
+            if let Some((_, prepared)) = self.prepared.iter().find(|(number, _)| *number == page) {
+                prepared.validate_replacements(&edits)?;
+            } else {
+                PreparedPage::load(&self.cos, page)?.validate_replacements(&edits)?;
+            }
+        }
+        Ok(())
+    }
+
     pub fn apply_edits(
         &mut self,
         page_number: u32,
@@ -175,6 +353,7 @@ impl DocumentSession {
         dry_run: bool,
     ) -> Result<EditReport, CoreError> {
         self.inspect_page(page_number)?;
+        self.validate_text(page_number, ops)?;
         let dom = self
             .dom_cache
             .get_mut(&page_number)
@@ -239,7 +418,7 @@ impl DocumentSession {
             .unwrap_or(&self.dom_cache[&page_number]);
         let plan = plan_redactions(original, rects, patterns);
         let outcome = redact_page_content_with_patterns(
-            &mut self.cos,
+            Arc::make_mut(&mut self.cos),
             page_number,
             &plan.op_indices,
             &plan.rects,
@@ -252,6 +431,8 @@ impl DocumentSession {
             + outcome.removed_inline_image_ops.len();
 
         // Re-baseline: the redacted content is the new original for this page.
+        self.previews.clear();
+        self.prepared.clear();
         self.dom_cache.remove(&page_number);
         self.original_doms.remove(&page_number);
         self.undo_stacks.remove(&page_number);
@@ -332,6 +513,7 @@ impl DocumentSession {
         self.revision += 1;
         self.render_cache.advance_revision(page_number, self.revision);
         self.edited = None;
+        self.previews.retain(|item| item.page != page_number);
     }
 
     fn page_has_pending_edits(&self, page_number: u32) -> bool {
@@ -367,7 +549,7 @@ impl DocumentSession {
 
     /// Clones the pristine base and applies every dirty page's DOM diff.
     fn build_edited_document(&self) -> Result<(CosDocument, Vec<String>), CoreError> {
-        let mut doc = self.cos.clone();
+        let mut doc = self.cos.as_ref().clone();
         let mut warnings = Vec::new();
         let mut pages: Vec<u32> = self.original_doms.keys().copied().collect();
         pages.sort_unstable();

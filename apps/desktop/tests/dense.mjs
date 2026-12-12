@@ -1,3 +1,4 @@
+import { connect } from "./cdp.mjs";
 import { spawn } from "node:child_process";
 import { mkdtempDisposableSync, readFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -22,7 +23,6 @@ const edge = spawn(
   ],
   { windowsHide: true },
 );
-const errors = [];
 const timeout = setTimeout(() => {
   edge.kill();
   throw Error("Edge timed out");
@@ -36,49 +36,9 @@ try {
     edge.on("exit", reject);
   });
   const pages = await (await fetch("http://127.0.0.1:" + port + "/json/list")).json();
-  const socket = new WebSocket(pages.find((p) => p.type === "page").webSocketDebuggerUrl);
-  await new Promise((resolve) => (socket.onopen = resolve));
-  let id = 0;
-  const pending = new Map();
-  socket.onmessage = (e) => {
-    const msg = JSON.parse(e.data);
-    if (msg.id) pending.get(msg.id)(msg);
-    if (
-      msg.method === "Runtime.exceptionThrown" ||
-      msg.params?.entry?.level === "error" ||
-      msg.params?.type === "error"
-    ) {
-      errors.push(msg.params);
-      console.error(msg.params);
-    }
-  };
-  function send(method, params = {}) {
-    return new Promise((resolve, reject) => {
-      pending.set(++id, (msg) => {
-        pending.delete(msg.id);
-        if (msg.error) reject(msg.error);
-        else resolve(msg.result);
-      });
-      socket.send(JSON.stringify({ method, params, id }));
-    });
-  }
-  async function evaluate(expression) {
-    const { result, exceptionDetails } = await send("Runtime.evaluate", {
-      expression,
-      returnByValue: true,
-      awaitPromise: true,
-    });
-    if (exceptionDetails) throw Error(exceptionDetails.exception?.description ?? exceptionDetails.text);
-    return result.value;
-  }
-  async function waitFor(expr) {
-    for (let i = 0; i < 100; i++) {
-      if (await evaluate(expr)) return;
-      await delay(30);
-    }
-    throw Error(expr);
-  }
-  for (const domain of ["Page", "Runtime", "Log", "Performance"]) await send(domain + ".enable");
+  const { socket, send, evaluate, waitFor, errors } = await connect(
+    pages.find((p) => p.type === "page").webSocketDebuggerUrl,
+  );
   await send("Page.addScriptToEvaluateOnNewDocument", {
     source: `
     const watchHead = new MutationObserver(()=>{
@@ -94,7 +54,7 @@ try {
   });
   await send("Page.navigate", { url: pathToFileURL("apps/desktop/dist/index.html").href });
   await delay(200);
-  await waitFor('typeof state!=="undefined" && !!state.pageImageUrl');
+  await waitFor('typeof state!=="undefined" && !!state.renderedPage');
   assert.equal(await evaluate('document.querySelector("meta[http-equiv]").content'), csp);
   await evaluate(`(async()=>{
    const page=getDemoDom(1);
@@ -203,6 +163,30 @@ try {
     ),
     true,
   );
+  // Scrolling moves only the toolbar. Check that the scroll handler neither
+  // remeasures the stage nor changes the editor's size.
+  const scroll = await evaluate(`(async () => {
+    const stage = el.stageScroll;
+    const original = stage.scrollTop;
+    const height = el.editTextarea.style.height;
+    const start = parseFloat(el.editPanel.style.top);
+    let reads = 0;
+    for (const element of [canvas, stage]) {
+      element.getBoundingClientRect = function () {
+        reads++;
+        return Element.prototype.getBoundingClientRect.call(this);
+      };
+    }
+    const afterScroll = () => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+    stage.scrollTop += 24;
+    await afterScroll();
+    const shift = start - parseFloat(el.editPanel.style.top);
+    stage.scrollTop = original;
+    await afterScroll();
+    for (const element of [canvas, stage]) delete element.getBoundingClientRect;
+    return { reads, shift, resized: height !== el.editTextarea.style.height };
+  })()`);
+  assert.deepEqual(scroll, { reads: 0, shift: 24, resized: false });
   await send("Input.insertText", { text: "long ".repeat(20) });
   await evaluate("el.dryRunBtn.click()");
   await waitFor('el.editReport.dataset.tone==="warning"');

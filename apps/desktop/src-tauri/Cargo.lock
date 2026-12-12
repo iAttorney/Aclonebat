@@ -30,10 +30,12 @@ name = "aclonebat-desktop"
 version = "0.1.0"
 dependencies = [
  "aclonebat-core",
+ "flate2",
  "serde",
  "serde_json",
  "tauri",
  "tauri-build",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
