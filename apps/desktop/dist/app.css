@@ -508,14 +508,18 @@ button:disabled {
 
 #editTextarea {
   position: absolute;
+  z-index: 2;
   resize: none;
-  padding: 0;
-  border: none;
-  outline: 2px solid #3363d6;
-  background: #fffef9;
-  color: #191c21;
-  font-family: Arial, sans-serif;
-  scrollbar-width: none;
+  padding: 4px 6px;
+  border: 1px solid #3363d6;
+  border-radius: 4px;
+  outline: 2px solid rgba(51, 99, 214, 0.35);
+  box-shadow: 0 4px 16px rgba(0, 0, 0, 0.32);
+  background: #ffffff;
+  color: #16191f;
+  font-family: system-ui, -apple-system, "Segoe UI", Arial, sans-serif;
+  overflow-y: auto;
+  scrollbar-width: thin;
 }
 
 .edit-panel {

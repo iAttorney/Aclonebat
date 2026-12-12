@@ -540,6 +540,7 @@ async function loadCurrentPage() {
     refreshUndoDepth();
     // The previous bitmap stays visible (stretched) until this one arrives.
     await renderCurrentPage();
+    scheduleNextPagePrefetch(page);
     return true;
   } catch (error) {
     if (page === state.page) showError(error, `Could not load page ${page}`);
@@ -638,6 +639,25 @@ async function goToPage(page) {
   await loadCurrentPage();
 }
 
+let prefetchTimer = null;
+
+function scheduleNextPagePrefetch(currentPage) {
+  if (prefetchTimer) {
+    window.clearTimeout(prefetchTimer);
+    prefetchTimer = null;
+  }
+  const nextPage = currentPage + 1;
+  if (!state.info || nextPage > state.totalPages || demoMode) return;
+  const revision = state.domRevision;
+  const dpi = computeRenderDpi();
+  prefetchTimer = window.setTimeout(() => {
+    prefetchTimer = null;
+    if (state.page !== currentPage || state.domRevision !== revision) return;
+    invokeInspectPage(nextPage).catch(() => {});
+    invokeRenderPagePng(nextPage, dpi).catch(() => {});
+  }, 120);
+}
+
 // Rebuild the overlays and the inspector for a new DOM, then re-apply the
 // selection and search highlight classes on the fresh elements.
 function renderDomViews() {
@@ -727,10 +747,13 @@ function paintBackground() {
 function markDirty(x, y, width, height) {
   const sx = canvas.width / overlayWidth;
   const sy = canvas.height / overlayHeight;
-  const left = Math.floor(x * sx) - 3;
-  const top = Math.floor(y * sy) - 3;
-  dirtyRects.push([left, top, Math.ceil((x + width) * sx) - left + 3,
-    Math.ceil((y + height) * sy) - top + 3]);
+  const left = Math.max(0, Math.floor(x * sx) - 3);
+  const top = Math.max(0, Math.floor(y * sy) - 3);
+  const right = Math.min(canvas.width, Math.ceil((x + width) * sx) + 3);
+  const bottom = Math.min(canvas.height, Math.ceil((y + height) * sy) + 3);
+  const w = right - left;
+  const h = bottom - top;
+  if (w > 0 && h > 0) dirtyRects.push([left, top, w, h]);
 }
 
 function drawBox(ctx, box, color, alpha, stroke, dx = 0, dy = 0) {
@@ -863,7 +886,9 @@ function selectNode(id, options = {}) {
   state.selectedId = id;
   syncSelection();
   const tableId = tableIdForCell(id);
-  if (tableId && collapsedTables.has(tableId)) setTableExpanded(tableId, true);
+  if (tableId && !state.inspectorCollapsed && collapsedTables.has(tableId)) {
+    setTableExpanded(tableId, true);
+  }
   el.editPanel.hidden = el.editTextarea.hidden = !edit;
   if (!edit) {
     setStatus(caps.note || id);
@@ -873,9 +898,18 @@ function selectNode(id, options = {}) {
   el.editNodeId.title = el.editNodeId.textContent;
   el.editReport.hidden = true;
   el.editTextarea.value = node.text;
+  autoSizeEditTextarea();
   updateEditActionButtons();
   el.editTextarea.focus({ preventScroll: true });
-  el.editTextarea.select();
+  const end = el.editTextarea.value.length;
+  el.editTextarea.setSelectionRange(end, end);
+}
+
+function autoSizeEditTextarea() {
+  if (el.editTextarea.hidden) return;
+  const minH = Number(el.editTextarea.dataset.minHeight) || 34;
+  el.editTextarea.style.height = minH + "px";
+  el.editTextarea.style.height = Math.max(minH, el.editTextarea.scrollHeight) + "px";
 }
 
 function positionEditor(box = overlayById.get(state.selectedId)) {
@@ -896,14 +930,20 @@ function positionEditor(box = overlayById.get(state.selectedId)) {
   const geo = pageGeometry(state.dom);
   const scale = overlayWidth / geo.displayWidth;
   const sideways = geo.rotation === 90 || geo.rotation === 270;
-  const width = sideways ? box.height * overlayHeight : box.width * overlayWidth;
-  const height = sideways ? box.width * overlayWidth : box.height * overlayHeight;
-  const font = Math.min(height, size > 0 ? size * scale : height / box.node.text.split("\n").length);
+  const rawWidth = sideways ? box.height * overlayHeight : box.width * overlayWidth;
+  const rawHeight = sideways ? box.width * overlayWidth : box.height * overlayHeight;
+  const naturalFont = size > 0 ? size * scale : rawHeight / Math.max(1, box.node.text.split("\n").length);
+  const font = Math.max(12, Math.min(26, naturalFont));
+  const width = Math.min(overlayWidth - 8, Math.max(rawWidth + 12, 200));
+  const height = Math.max(rawHeight + 10, Math.ceil(font * 1.45) + 10, 34);
+  el.editTextarea.dataset.minHeight = String(height);
+  const centerX = Math.max(width / 2 + 4, Math.min(overlayWidth - width / 2 - 4, (box.left + box.width / 2) * overlayWidth));
+  const centerY = Math.max(height / 2 + 4, Math.min(overlayHeight - height / 2 - 4, (box.top + box.height / 2) * overlayHeight));
   Object.assign(el.editTextarea.style, {
-    left: toPercent(box.left + box.width / 2), top: toPercent(box.top + box.height / 2),
+    left: toPercent(centerX / overlayWidth), top: toPercent(centerY / overlayHeight),
     width: width + "px", height: height + "px",
     transform: "translate(-50%, -50%) rotate(" + geo.rotation + "deg)",
-    fontSize: font + "px", lineHeight: Math.min(height, font * 1.18) + "px",
+    fontSize: font + "px", lineHeight: Math.round(font * 1.3) + "px",
   });
 }
 
@@ -2626,10 +2666,22 @@ function wireEvents() {
   canvas.addEventListener("pointerleave", () => setHover(null));
   canvas.addEventListener("click", onOverlayClick);
   canvas.addEventListener("pointerdown", onOverlayPointerDown);
+  let hoverFrame = 0;
+  let lastHoverEvent = null;
   canvas.addEventListener("pointermove", (event) => {
-    if (dragState) onBoxDragMove(event);
-    else setHover(hitTest(event));
+    if (dragState) {
+      onBoxDragMove(event);
+      return;
+    }
+    lastHoverEvent = event;
+    if (!hoverFrame) {
+      hoverFrame = window.requestAnimationFrame(() => {
+        hoverFrame = 0;
+        if (lastHoverEvent && !dragState) setHover(hitTest(lastHoverEvent));
+      });
+    }
   });
+  el.editTextarea.addEventListener("input", autoSizeEditTextarea);
   canvas.addEventListener("pointerup", (event) => endBoxDrag(event, true));
   canvas.addEventListener("pointercancel", (event) => endBoxDrag(event, false));
 

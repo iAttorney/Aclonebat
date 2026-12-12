@@ -104,13 +104,39 @@ impl<'a> Line<'a> {
 
 pub(crate) fn join_run_text(runs: &[&TextRun]) -> String {
     let mut text = String::new();
-    for part in runs.iter().map(|run| run.text.trim()).filter(|s| !s.is_empty()) {
-        if !text.is_empty() {
-            text.push(' ');
+    let mut prev: Option<&TextRun> = None;
+
+    for &run in runs {
+        if run.text.is_empty() {
+            continue;
         }
-        text.push_str(part);
+        let has_leading_ws = run.text.starts_with(char::is_whitespace);
+        let trimmed = run.text.trim();
+        if trimmed.is_empty() {
+            if !text.is_empty() && !text.ends_with(' ') {
+                text.push(' ');
+            }
+            prev = Some(run);
+            continue;
+        }
+
+        if let Some(p) = prev {
+            let prev_trailing_ws = p.text.ends_with(char::is_whitespace);
+            let gap = run.bbox.x0 - p.bbox.x1;
+            let ref_size = p.font_size.min(run.font_size).max(1.0);
+            let word_gap = gap > ref_size * 0.18;
+            if !text.is_empty()
+                && !text.ends_with(' ')
+                && (prev_trailing_ws || has_leading_ws || word_gap)
+            {
+                text.push(' ');
+            }
+        }
+        text.push_str(trimmed);
+        prev = Some(run);
     }
-    text
+
+    text.trim().to_string()
 }
 
 pub(crate) fn union_bbox(boxes: impl Iterator<Item = Rect>) -> Rect {
