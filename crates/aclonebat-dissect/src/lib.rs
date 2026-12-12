@@ -9,7 +9,11 @@ pub enum NodeKind {
     Paragraph,
     ListItem,
     Table,
+    /// One cell of a table; id is `{table_id}/r{row}c{col}`.
+    TableCell,
     Image,
+    /// Aggregated vector graphics (rules, borders, shapes); never has text.
+    Graphic,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -34,6 +38,11 @@ pub struct DomNode {
 pub struct PageDom {
     pub page_number: u32,
     pub media_box: Rect,
+    /// Visible region the renderer draws (CropBox ∩ MediaBox), PDF user space.
+    pub view_box: Rect,
+    /// Page `/Rotate` (0, 90, 180, 270), applied clockwise when displayed.
+    #[serde(default)]
+    pub rotation: u16,
     pub nodes: Vec<DomNode>,
 }
 
@@ -145,6 +154,7 @@ pub fn dissect_page(pde: &PdePageContent) -> PageDom {
     for elem in &pde.elements {
         match elem {
             PdeElement::TextRun(run) => sorted_runs.push(run),
+            PdeElement::Path(_) => {}
             PdeElement::Image(img) => {
                 nodes.push(DomNode {
                     id: String::new(),
@@ -195,7 +205,9 @@ pub fn dissect_page(pde: &PdePageContent) -> PageDom {
             NodeKind::Paragraph => "p",
             NodeKind::ListItem => "li",
             NodeKind::Table => "tbl",
+            NodeKind::TableCell => "cell",
             NodeKind::Image => "img",
+            NodeKind::Graphic => "g",
         };
         node.id = format!("p{}/{prefix}{idx}", pde.page_number);
     }
@@ -203,6 +215,8 @@ pub fn dissect_page(pde: &PdePageContent) -> PageDom {
     PageDom {
         page_number: pde.page_number,
         media_box: pde.media_box,
+        view_box: pde.crop_box,
+        rotation: pde.rotation,
         nodes,
     }
 }
@@ -977,6 +991,16 @@ impl PageDom {
                     }
                     out.push('\n');
                 }
+                NodeKind::TableCell => {
+                    let text = node.text.as_deref().unwrap_or("").replace('\n', " ");
+                    out.push_str(&format!("<!-- {} -->\n{}\n\n", node.id, text));
+                }
+                NodeKind::Graphic => {
+                    out.push_str(&format!(
+                        "<!-- {} -->\n[Graphic bbox=({:.1}, {:.1}, {:.1}, {:.1})]\n\n",
+                        node.id, node.bbox.x0, node.bbox.y0, node.bbox.x1, node.bbox.y1
+                    ));
+                }
                 NodeKind::Image => {
                     out.push_str(&format!(
                         "<!-- {} -->\n[Image bbox=({:.1}, {:.1}, {:.1}, {:.1})]\n\n",
@@ -1000,6 +1024,7 @@ mod tests {
             font_size,
             bbox,
             op_index,
+            in_form: false,
         })
     }
 
@@ -1007,6 +1032,8 @@ mod tests {
         PdePageContent {
             page_number: 1,
             media_box: Rect::new(0.0, 0.0, 612.0, 792.0),
+            crop_box: Rect::new(0.0, 0.0, 612.0, 792.0),
+            rotation: 0,
             elements,
         }
     }
@@ -1016,6 +1043,8 @@ mod tests {
         let pde = PdePageContent {
             page_number: 1,
             media_box: Rect::new(0.0, 0.0, 612.0, 792.0),
+            crop_box: Rect::new(0.0, 0.0, 612.0, 792.0),
+            rotation: 0,
             elements: vec![
                 PdeElement::TextRun(TextRun {
                     text: "Title".into(),
@@ -1023,6 +1052,7 @@ mod tests {
                     font_size: 20.0,
                     bbox: Rect::new(72.0, 700.0, 140.0, 720.0),
                     op_index: 0,
+                    in_form: false,
                 }),
                 PdeElement::TextRun(TextRun {
                     text: "First line".into(),
@@ -1030,6 +1060,7 @@ mod tests {
                     font_size: 12.0,
                     bbox: Rect::new(72.0, 660.0, 150.0, 672.0),
                     op_index: 1,
+                    in_form: false,
                 }),
                 PdeElement::TextRun(TextRun {
                     text: "Second line".into(),
@@ -1037,6 +1068,7 @@ mod tests {
                     font_size: 12.0,
                     bbox: Rect::new(72.0, 646.0, 160.0, 658.0),
                     op_index: 2,
+                    in_form: false,
                 }),
             ],
         };

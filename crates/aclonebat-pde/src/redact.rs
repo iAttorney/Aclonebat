@@ -240,7 +240,7 @@ mod tests {
             .iter()
             .filter_map(|e| match e {
                 PdeElement::TextRun(run) => Some(run.text.as_str()),
-                PdeElement::Image(_) => None,
+                PdeElement::Image(_) | PdeElement::Path(_) => None,
             })
             .collect();
         assert!(
@@ -272,7 +272,7 @@ mod tests {
             .iter()
             .filter_map(|e| match e {
                 PdeElement::TextRun(run) => Some(run.text.as_str()),
-                PdeElement::Image(_) => None,
+                PdeElement::Image(_) | PdeElement::Path(_) => None,
             })
             .collect();
         assert_eq!(after_text, vec!["Public hello"]);

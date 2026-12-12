@@ -166,6 +166,8 @@ mod tests {
         PageDom {
             page_number: 1,
             media_box: Rect::new(0.0, 0.0, 612.0, 792.0),
+            view_box: Rect::new(0.0, 0.0, 612.0, 792.0),
+            rotation: 0,
             nodes: vec![DomNode {
                 id: "p1/p0".into(),
                 kind: NodeKind::Paragraph,

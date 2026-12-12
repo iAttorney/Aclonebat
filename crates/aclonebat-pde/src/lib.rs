@@ -55,14 +55,41 @@ pub struct TextRun {
     pub font_size: f32,
     pub bbox: Rect,
     /// Index of the originating operator in the decoded content stream.
+    /// For runs drawn inside a Form XObject this is the page-level `Do` index.
     pub op_index: usize,
+    /// True when the run was drawn inside a Form XObject (read-only via page ops).
+    #[serde(default)]
+    pub in_form: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ImagePlacement {
     pub xobject_name: String,
     pub bbox: Rect,
+    /// Page-level `Do` operator index (also for images nested in Form XObjects).
     pub op_index: usize,
+    /// True when the image was drawn inside a Form XObject.
+    #[serde(default)]
+    pub in_form: bool,
+}
+
+/// A painted vector path (stroke and/or fill) in PDF user space.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PathElement {
+    /// Bounding box of the path in user space (after CTM).
+    pub bbox: Rect,
+    /// Index of the first path-construction operator (`m`, `re`, ...).
+    pub first_op_index: usize,
+    /// Index of the painting operator (`S`, `f`, `B`, `n`, ...).
+    /// For paths drawn inside a Form XObject both indices are the page-level `Do`.
+    pub op_index: usize,
+    pub stroked: bool,
+    pub filled: bool,
+    /// Straight segments `[x0, y0, x1, y1]` in user space; rectangles are
+    /// expanded to their four edges and curves approximated by chords.
+    pub segments: Vec<[f32; 4]>,
+    #[serde(default)]
+    pub in_form: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -70,12 +97,17 @@ pub struct ImagePlacement {
 pub enum PdeElement {
     TextRun(TextRun),
     Image(ImagePlacement),
+    Path(PathElement),
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PdePageContent {
     pub page_number: u32,
     pub media_box: Rect,
+    /// Visible region: CropBox intersected with MediaBox (what PDFium renders).
+    pub crop_box: Rect,
+    /// Page `/Rotate` normalised to 0, 90, 180 or 270 (clockwise).
+    pub rotation: u16,
     pub elements: Vec<PdeElement>,
 }
 
@@ -187,6 +219,7 @@ pub fn extract_page_pde(doc: &CosDocument, page_number: u32) -> Result<PdePageCo
                         font_size: effective_size,
                         bbox: Rect::new(x, y, x + est_width, y + effective_size),
                         op_index,
+                        in_form: false,
                     }));
                     advance_text_x(&mut gs, est_width);
                 }
@@ -216,6 +249,7 @@ pub fn extract_page_pde(doc: &CosDocument, page_number: u32) -> Result<PdePageCo
                             font_size: effective_size,
                             bbox: Rect::new(x, y, x + est_width, y + effective_size),
                             op_index,
+                            in_form: false,
                         }));
                         advance_text_x(&mut gs, est_width);
                     }
@@ -231,6 +265,7 @@ pub fn extract_page_pde(doc: &CosDocument, page_number: u32) -> Result<PdePageCo
                         xobject_name: String::from_utf8_lossy(name).into_owned(),
                         bbox: Rect::new(x0, y0, x1, y1),
                         op_index,
+                        in_form: false,
                     }));
                 }
             }
@@ -241,6 +276,8 @@ pub fn extract_page_pde(doc: &CosDocument, page_number: u32) -> Result<PdePageCo
     Ok(PdePageContent {
         page_number,
         media_box,
+        crop_box: media_box,
+        rotation: 0,
         elements,
     })
 }
@@ -462,7 +499,7 @@ mod tests {
             .iter()
             .filter_map(|element| match element {
                 PdeElement::TextRun(run) => Some(run),
-                PdeElement::Image(_) => None,
+                PdeElement::Image(_) | PdeElement::Path(_) => None,
             })
             .collect()
     }

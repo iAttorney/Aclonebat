@@ -44,6 +44,7 @@ pub fn detect_scanned_page(pde: &PdePageContent) -> ScanAnalysis {
     for element in &pde.elements {
         match element {
             PdeElement::TextRun(_) => text_run_count += 1,
+            PdeElement::Path(_) => {}
             PdeElement::Image(image) => {
                 image_count += 1;
                 let width = (image.bbox.x1 - image.bbox.x0).abs();
@@ -255,6 +256,7 @@ mod tests {
             font_size: 12.0,
             bbox,
             op_index: 0,
+            in_form: false,
         })
     }
 
@@ -263,6 +265,7 @@ mod tests {
             xobject_name: "Im1".to_string(),
             bbox,
             op_index,
+            in_form: false,
         })
     }
 
@@ -270,6 +273,8 @@ mod tests {
         PdePageContent {
             page_number: 1,
             media_box: media_box(),
+            crop_box: media_box(),
+            rotation: 0,
             elements,
         }
     }

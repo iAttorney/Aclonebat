@@ -309,7 +309,7 @@ mod tests {
             .iter()
             .filter_map(|element| match element {
                 PdeElement::TextRun(run) => Some(run.clone()),
-                PdeElement::Image(_) => None,
+                PdeElement::Image(_) | PdeElement::Path(_) => None,
             })
             .collect()
     }
